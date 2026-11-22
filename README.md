@@ -4,6 +4,12 @@ DeskTodo 是一款原生 Windows 桌面整理工具。它用可移动、可缩�
 
 当前主工程是 `DeskTodo.Next`，使用 C++17、Win32、Direct2D、Direct3D 11、WIC、Windows OCR 和 Winsock 等原生 Windows 技术构建，不依赖 .NET 运行时。
 
+## 2026-11-23 截图翻译更新
+
+- **直接贴译**。按 **Ctrl + Alt + T**，拖动框选并松开，译文就绪后会自动显示在选区。也可以在普通截图中选好区域后按 **T**。按 **空格** 对照原图，按 **Esc** 取消或关闭，右键可打开完整翻译对照。
+- **逐行对齐**。译文根据原字位置排版。放不下或需要核对的行保留原文，整张都无法贴合时用可滚动的选区阅读框显示完整译文。
+- **在线与离线引擎**。支持 Google、MyMemory、DeepL 官方 API 及简体中文与英语双向离线翻译。离线模型已加载时，本机同一组 12 条短句从约 1.08 秒降至 0.22–0.28 秒，单独测量翻译阶段。[验证记录](docs/translation-upgrade-2026-11.md)
+
 ## 2026-11-04 全项目审核
 
 本轮覆盖当前原生主工程、构建与测试脚本，以及早期 Lua 示例。修复截图交互、桌面图标批量恢复、空布局持久化、文件覆盖保护、组件计时与窗口恢复、命令参数校验和黑洞空入口等问题。详细范围、回归结果与尚未验证的场景见[全项目审核记录](docs/full-code-review-2026-11-04.md)。
@@ -51,10 +57,13 @@ DeskTodo 是一款原生 Windows 桌面整理工具。它用可移动、可缩�
 - 支持 LaTeX 识别结果窗口（由 OCR 文本转换，不是专用公式识别模型）。
 - 贴图窗口支持缩放、复制、另存为和关闭。
 - 框选后点击工具栏末尾的“文A”截图翻译按钮，可自动识别源语言，选择中文、英文、日文、韩文、法文等 22 种目标语言，查看截图预览及原文/译文对照并复制译文。
-- 截图翻译在 DeskTodo 内独立实现：本地 OCR → 文字翻译 → 原译文对照，不依赖安装或调用有道词典、有道云，也不需要账号或密钥。默认 Google 翻译，可切换 MyMemory；仅识别出的原文会发送给所选翻译服务，截图本身保留在本机。
+- 截图翻译在 DeskTodo 内独立实现：本地 OCR → 文字翻译 → 原译文对照，不依赖安装或调用有道词典、有道云。支持 Google、MyMemory、DeepL 官方 API 和中英离线模型；Google / MyMemory 无需密钥，DeepL 在“引擎设置”中填写 API 密钥；仅识别出的原文会发送给所选翻译服务，截图本身保留在本机。
 - 原文可以修改或粘贴；支持交换语言、复制原文/译文/双语对照。切换目标语言或翻译引擎会复用当前原文；切换源语言会使旧 OCR 缓存失效，但保留你编辑或粘贴的文字，点击“重新识别”可重新读取截图。识别成功但联网失败时仍保留原文；取消和关窗后旧结果不会写回。
 - 本地 PP-OCRv6 medium 支持中简繁、英文、日文和多种拉丁文字。韩文、俄文、阿拉伯文等其他源语言使用对应 Windows OCR 语言包；未安装时会提示安装，也可以直接粘贴原文翻译。22 种翻译语言不代表所有系统均已安装对应 OCR 包。
-- 在线翻译受网络与服务限制：Google 使用其免密钥客户端接口，服务地址或限制可能变化；MyMemory 使用[公开查询 API](https://mymemory.translated.net/doc/spec.php)，匿名额度目前为[每日 5000 字符](https://mymemory.translated.net/doc/usagelimits.php)，长文本按 UTF-8 字节边界分段。引擎不可用时可手动切换。当前不包含离线机器翻译模型。
+- 在线翻译受网络与服务限制：Google 使用其免密钥客户端接口，服务地址或限制可能变化；MyMemory 使用[公开查询 API](https://mymemory.translated.net/doc/spec.php)，匿名额度目前为[每日 5000 字符](https://mymemory.translated.net/doc/usagelimits.php)，长文本按 UTF-8 字节边界分段。引擎不可用时可手动切换。中英离线模型在首次准备后可以断网使用，源码构建运行 `DeskTodo.Next/setup-translation.ps1` 准备运行时和模型，分发时保留 EXE 旁的 `translation` 目录。
+
+- 翻译会批量处理 OCR 文本、复用 HTTP 连接并缓存最近的译文。DeepL 同批处理至多 50 个区域，并接收截图中的文字作为上下文。
+- 选区位于同一个源窗口时，贴译可随窗口平移。打开贴译前检测到页面滚动、被遮挡或布局改变时，会提示重新截图。
 
 ### 局域网快传
 
@@ -138,6 +147,14 @@ git submodule update --init --recursive
 模型并校验 SHA256，存放在被 Git 忽略的 `DeskTodo.Next\deps\ocr` 下。
 首次准备需要联网；实际识别完全在本机进行，不上传截图。
 
+如需在源码构建中启用简体中文与英语双向离线翻译，请在配置 CMake 前执行：
+
+```powershell
+.\DeskTodo.Next\setup-translation.ps1
+```
+
+构建会将模型和运行时复制到 `Release\translation`。分发时将该目录和 EXE 一起保留，启动后在截图翻译窗口选择“离线中英”。
+
 Visual Studio 2026：
 
 ```powershell
@@ -179,6 +196,7 @@ DeskTodo.Next\build\Release\DeskTodo.Next.exe
 | `Ctrl + Shift + N` | 新建格子 |
 | `Ctrl + Shift + L` | 锁定或解锁全部格子 |
 | `Ctrl + Shift + A` | 开始截图 |
+| `Ctrl + Alt + T` | 框选后直接贴译，贴译中再次按下可切换原图 |
 | `Ctrl + Shift + F5` | 刷新格子 |
 | `Ctrl + Shift + Q` | 退出 DeskTodo |
 | `Ctrl + Alt + D` | 通过桌面快捷方式启动 DeskTodo |

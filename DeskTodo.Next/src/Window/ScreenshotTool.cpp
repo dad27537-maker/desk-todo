@@ -7,6 +7,7 @@
 #include "Window/TranslationWindow.h"
 
 #include <ShlObj.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <commdlg.h>
 #include <cmath>
@@ -104,7 +105,7 @@ const wchar_t* CaptureActionHint(CaptureAction action) {
     case CaptureAction::Copy: return L"复制";
     case CaptureAction::Ocr: return L"文字识别";
     case CaptureAction::LatexOcr: return L"LaTeX 识别";
-    case CaptureAction::Translate: return L"截图翻译";
+    case CaptureAction::Translate: return L"翻译 · T 贴译";
     case CaptureAction::Move: return L"移动选区";
     case CaptureAction::Pen: return L"画笔";
     case CaptureAction::Arrow: return L"箭头";
@@ -348,7 +349,7 @@ bool ScreenshotTool::CaptureVirtualScreen() {
     return ok;
 }
 
-bool ScreenshotTool::StartCapture() {
+bool ScreenshotTool::StartCapture(bool directTranslation) {
     if (ocrThread_.joinable()) {
         if (ocrWork_ && !ocrWork_->complete.load()) {
             if (captureWindow_) SetForegroundWindow(captureWindow_);
@@ -364,8 +365,18 @@ bool ScreenshotTool::StartCapture() {
         CaptureDiag(L"StartCapture: RegisterClasses failed");
         return false;
     }
+    if (captureWindow_) CancelCapture();
+    directTranslation_=directTranslation;
+    if (directTranslation_) {
+        hiddenEditor_=FindWindowW(L"DeskTodoTranslation",nullptr);
+        DWORD pid=0;
+        GetWindowThreadProcessId(hiddenEditor_,&pid);
+        if (pid!=GetCurrentProcessId() || !IsWindowVisible(hiddenEditor_)) hiddenEditor_=nullptr;
+        if (hiddenEditor_) { ShowWindow(hiddenEditor_,SW_HIDE); GdiFlush(); DwmFlush(); }
+    }
     if (!CaptureVirtualScreen()) {
         CaptureDiag(L"StartCapture: CaptureVirtualScreen failed");
+        CancelCapture();
         return false;
     }
     if (captureWindow_) DestroyWindow(captureWindow_);
@@ -391,8 +402,9 @@ bool ScreenshotTool::StartCapture() {
         virtualScreen_.right - virtualScreen_.left,
         virtualScreen_.bottom - virtualScreen_.top,
         nullptr, nullptr, instance_, this);
-    if (!captureWindow_) return false;
-    ShowWindow(captureWindow_, SW_SHOW);
+    if (!captureWindow_) { CancelCapture(); return false; }
+    SetWindowPos(captureWindow_, HWND_TOPMOST, virtualScreen_.left, virtualScreen_.top,
+        virtualScreen_.right - virtualScreen_.left, virtualScreen_.bottom - virtualScreen_.top, SWP_SHOWWINDOW);
     SetForegroundWindow(captureWindow_);
     SetCapture(captureWindow_);
     CaptureDiag(L"StartCapture: window shown");
@@ -446,6 +458,9 @@ void ScreenshotTool::CancelCapture() {
     movingSelection_ = false;
     annotating_ = false;
     resizingEdges_ = CaptureRegion::None;
+    directTranslation_=false;
+    if (hiddenEditor_ && IsWindow(hiddenEditor_)) ShowWindow(hiddenEditor_,SW_SHOW);
+    hiddenEditor_=nullptr;
 }
 
 void ScreenshotTool::PaintCapture(HDC dc) {
@@ -597,7 +612,7 @@ void ScreenshotTool::PaintMagnifier(HDC dc) {
     HGDIOBJ oldFont = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(250, 251, 252));
-    DrawTextW(dc, details, -1, &footer, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc,directTranslation_?L"拖动框选，松开贴译 · Esc 取消":details,-1,&footer,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     SelectObject(dc, oldFont);
     DeleteObject(font);
 
@@ -1157,8 +1172,10 @@ void ScreenshotTool::ExecuteCaptureAction(CaptureAction action) {
     }
     if (action == CaptureAction::Translate) {
         GdiFlush();
+        bool direct=directTranslation_;
+        hiddenEditor_=nullptr;
         CancelCapture();
-        TranslationWindow::Show(nullptr, bitmap);
+        TranslationWindow::Show(nullptr,bitmap,sourceRegion,direct);
         return;
     }
     if (action == CaptureAction::Ocr || action == CaptureAction::LatexOcr) {
@@ -1531,6 +1548,7 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
                            GET_Y_LPARAM(lp) + virtualScreen_.top };
             selection_ = CaptureRegion::Normalize(selectionStart_, CaptureRegion::ClampPoint(current, virtualScreen_));
             selectionReady_ = CaptureRegion::IsValid(selection_);
+            if (selectionReady_ && directTranslation_) { ExecuteCaptureAction(CaptureAction::Translate); return 0; }
             if (selectionReady_) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             {
                 std::wstringstream stream;
@@ -1546,6 +1564,9 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) { CancelCapture(); return 0; }
+        if (wp=='T' && selectionReady_ && activeTool_!=CaptureAction::Text && !IsControlPressed()) {
+            directTranslation_=true; ExecuteCaptureAction(CaptureAction::Translate); return 0;
+        }
         if (selectionReady_ && IsControlPressed()) {
             if (wp == 'C') { ExecuteCaptureAction(CaptureAction::Copy); return 0; }
             if (wp == 'V') { ExecuteCaptureAction(CaptureAction::Pin); return 0; }
@@ -1556,6 +1577,7 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
         // SetCapture can notify us even when capture remains on this window.
         // Only finish a drag when capture actually transfers away.
         if (reinterpret_cast<HWND>(lp) == captureWindow_) return 0;
+        if (directTranslation_ && selecting_) { selecting_=false; CancelCapture(); return 0; }
         if (selecting_ || resizingEdges_ || movingSelection_ || annotating_) {
             OnCaptureMessage(WM_LBUTTONUP, 0, MAKELPARAM(
                 cursorPosition_.x - virtualScreen_.left, cursorPosition_.y - virtualScreen_.top));

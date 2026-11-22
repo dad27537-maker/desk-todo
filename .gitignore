@@ -51,3 +51,4 @@ crashdumps/
 
 # Downloaded OCR SDKs, runtime libraries, and model weights
 DeskTodo.Next/deps/ocr/
+DeskTodo.Next/deps/translation/

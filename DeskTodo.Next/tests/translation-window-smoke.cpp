@@ -14,9 +14,19 @@ std::atomic<int> requests{0}, completed{0};
 std::atomic<int> bitmapRequests{0}, textRequests{0};
 std::atomic<bool> failed{false};
 std::atomic<bool> releaseCancelledRequest{false}, releaseClosedRequest{false};
+std::atomic<bool> releaseFailedRequest{false};
 std::string failure;
 int checks = 0;
 std::string showcase;
+bool quickMode=false;
+HWND TestWindow(const wchar_t* cls,const wchar_t* title=nullptr) {
+    HWND w=nullptr;
+    while ((w=FindWindowExW(nullptr,w,cls,title))) {
+        DWORD pid=0; GetWindowThreadProcessId(w,&pid);
+        if (pid==GetCurrentProcessId()) return w;
+    }
+    return nullptr;
+}
 const std::wstring ShowcaseOriginal = L"Great ideas travel across languages.\r\n\r\n"
     L"Capture text from a document, a website, or a conversation. Edit the original on the left and keep the translated version beside it.\r\n\r\n"
     L"Everything starts with a screenshot. Your image stays on this device; only the recognized text is sent to your selected translation service.";
@@ -92,12 +102,12 @@ bool TranslationService::TranslateText(const std::wstring& text, const Settings&
     return showcase != "--preview-error";
 }
 bool TranslationService::TranslateBitmap(HBITMAP bitmap, const Settings& settings, Result& result,
-    std::wstring& error, const std::atomic<bool>& cancelled, const Transport&) {
+    std::wstring& error, const std::atomic<bool>& cancelled, const Transport&, const RecognitionCallback& onRecognized) {
     const int bitmapRequest = ++bitmapRequests;
     ++requests;
     // Keep these jobs pending until the driver has observed cancellation or
     // closure. A fixed sleep races with UI scheduling on a loaded machine.
-    if (showcase.empty() && bitmapRequest == 1)
+    if (!quickMode && showcase.empty() && bitmapRequest == 1)
         Wait([] { return releaseCancelledRequest.load(); });
     else if (showcase.empty() && bitmapRequest == 4)
         Wait([] { return releaseClosedRequest.load(); });
@@ -106,14 +116,29 @@ bool TranslationService::TranslateBitmap(HBITMAP bitmap, const Settings& setting
     const bool valid = GetObjectW(bitmap, sizeof(details), &details) != 0;
     if (!valid) { failed = true; error = L"invalid bitmap lifetime"; }
     result = {L"Hello world!", settings.target == L"ja" ? L"こんにちは世界！" : L"你好，世界！", L"en", settings.target};
+    if (onRecognized) onRecognized({{{20,25,190,65},L"Hello world!",1.f}});
+    if (bitmapRequest==3 && showcase.empty()) {
+        Wait([] { return releaseFailedRequest.load(); });
+        result.translated.clear(); error=L"模拟网络失败"; ++completed; return false;
+    }
+    result.regions.push_back({{20,25,190,65},result.original,result.translated,1.f});
     ++completed;
     // Return success even after cancellation to exercise suppression by the UI.
     return valid;
 }
 
+bool TranslationService::SaveDeepLKey(const std::wstring&,std::wstring&) { return true; }
+bool TranslationService::TranslateRegions(const std::vector<OcrService::TextRegion>& regions,const Settings& settings,
+    Result& result,std::wstring& error,const std::atomic<bool>& cancelled,const Transport& transport) {
+    std::wstring text; for (const auto& r:regions) text+=r.text;
+    if (!TranslateText(text,settings,result,error,cancelled,transport)) return false;
+    for (const auto& r : regions) result.regions.push_back({r.bounds,r.text,result.translated,r.confidence});
+    return true;
+}
 int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc > 1 && std::string(argv[1]).find("--preview") == 0) showcase = argv[1];
+    quickMode=argc>1 && std::string(argv[1])=="--quick";
     OleInitialize(nullptr);
     HDC screen = GetDC(nullptr);
     HBITMAP bitmap = CreateCompatibleBitmap(screen, 360, 100);
@@ -131,10 +156,28 @@ int main(int argc, char** argv) {
     DeleteDC(image);
     ReleaseDC(nullptr, screen);
     GdiFlush();
+    HWND fixture=nullptr;
+    if (quickMode) {
+        fixture=CreateWindowExW(WS_EX_TOPMOST,L"STATIC",L"",WS_POPUP|WS_VISIBLE|SS_BITMAP,12,18,360,100,nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(fixture,STM_SETIMAGE,IMAGE_BITMAP,reinterpret_cast<LPARAM>(bitmap));
+        RedrawWindow(fixture,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW);
+    }
     auto driver = std::thread([] {
         HWND window = nullptr;
         try {
-            Check(Wait([&] { window = FindWindowW(L"DeskTodoTranslation", nullptr); return window != nullptr; }), "translation window created");
+            Check(Wait([&] { window = TestWindow(L"DeskTodoTranslation"); return window != nullptr; }), "translation window created");
+            if (quickMode) {
+                Check(Wait([&]{return TestWindow(L"STATIC",L"正在识别选区…   Esc 取消")!=nullptr;}) && !IsWindowVisible(window),
+                    "direct capture shows only a compact cancellable progress window");
+                HWND overlay=nullptr;
+                Check(Wait([&]{overlay=TestWindow(L"DeskTodoTranslationOverlay");return overlay && IsWindowVisible(overlay);}),
+                    "direct capture automatically displays positioned translation without clicking");
+                Check(!IsWindowVisible(window),"editor stays hidden during direct capture");
+                SendMessageW(overlay,WM_KEYDOWN,VK_SPACE,0);
+                PostMessageW(overlay,WM_KEYDOWN,VK_ESCAPE,0);
+                Check(Wait([&]{return !IsWindow(window);}),"Esc returns directly to the source");
+                return;
+            }
             if (!showcase.empty()) {
                 Check(Wait([&] { return !Text(window, 6206).empty() && IsWindowEnabled(GetDlgItem(window, 6203)) &&
                     Text(window, 6215).find(L"翻译完成") == 0; }), "preview initial result");
@@ -163,6 +206,7 @@ int main(int argc, char** argv) {
                 return;
             }
             Check(Wait([&] { return requests == 1; }), "screenshot automatically translates without any credentials");
+            Check(SendDlgItemMessageW(window,6208,CB_GETCOUNT,0,0)==4,"Google, MyMemory, DeepL and offline engines are selectable");
             Check(Wait([&] { return IsWindowEnabled(GetDlgItem(window, 6204)) && !IsWindowEnabled(GetDlgItem(window, 6203)); }),
                 "request locks duplicate starts while keeping cancel available");
             PostMessageW(window, WM_COMMAND, 6204, 0);
@@ -171,6 +215,12 @@ int main(int argc, char** argv) {
             releaseCancelledRequest = true;
             Check(Wait([&] { return completed == 1; }), "cancelled worker completes safely");
             Check(Text(window, 6206).empty(), "cancelled result never appears");
+            PostMessageW(window,WM_COMMAND,6223,0);
+            HWND keyDialog=nullptr;
+            Check(Wait([&]{keyDialog=TestWindow(L"#32770",L"DeepL 官方 API 设置");return keyDialog!=nullptr;}),"DeepL configuration opens");
+            Check((GetWindowLongPtrW(GetDlgItem(keyDialog,101),GWL_STYLE)&ES_PASSWORD)!=0,"DeepL key input is masked");
+            PostMessageW(keyDialog,WM_COMMAND,IDCANCEL,0);
+            Check(Wait([&]{return !IsWindow(keyDialog);}),"DeepL settings cancel without saving");
             SendDlgItemMessageW(window, 6202, CB_SETCURSEL, 2, 0);
             PostMessageW(window, WM_COMMAND, MAKEWPARAM(6202, CBN_SELCHANGE), 0);
             PostMessageW(window, WM_COMMAND, 6203, 0);
@@ -206,15 +256,21 @@ int main(int argc, char** argv) {
             Check(Wait([&] { return Text(window, 6215) == L"源语言已切换，将使用你编辑的原文翻译。"; }) &&
                 Text(window, 6205) == L"你好，世界！", "selecting source language preserves edited or pasted original");
             PostMessageW(window, WM_COMMAND, 6210, 0);
-            Check(Wait([&] { return completed == 4 && Text(window, 6205) == L"Hello world!"; }) && bitmapRequests == 3,
-                "explicit re-recognition replaces edits using the screenshot");
+            Check(Wait([&] { return Text(window,6205)==L"Hello world!" && Text(window,6215).find(L"已识别")==0; }),
+                "recognized text appears while the service is still translating");
+            releaseFailedRequest=true;
+            Check(Wait([&] { return completed==4 && Text(window,6215)==L"模拟网络失败"; }) &&
+                !IsWindowEnabled(GetDlgItem(window,6222)), "failed translation cannot show a stale overlay");
+            PostMessageW(window, WM_COMMAND, 6203, 0);
+            Check(Wait([&] { return completed==5 && IsWindowEnabled(GetDlgItem(window,6203)) && IsWindowEnabled(GetDlgItem(window,6222)); }) && bitmapRequests==3,
+                "retry after provider failure reuses OCR coordinates and restores positioned translation");
             SendDlgItemMessageW(window, 6201, CB_SETCURSEL, 3, 0);
             PostMessageW(window, WM_COMMAND, MAKEWPARAM(6201, CBN_SELCHANGE), 0);
             Check(Wait([&] { return Text(window, 6205).empty(); }), "source language change discards stale recognition");
             PostMessageW(window, WM_COMMAND, 6203, 0);
-            Check(Wait([&] { return requests == 5 && bitmapRequests == 4; }), "source change reruns local OCR");
+            Check(Wait([&] { return requests == 6 && bitmapRequests == 4; }), "source change reruns local OCR");
             PostMessageW(window, WM_CLOSE, 0, 0);
-            Check(Wait([&] { return !IsWindow(window); }) && completed == 4,
+            Check(Wait([&] { return !IsWindow(window); }) && completed == 5,
                 "closing the result window does not wait for the worker");
             releaseClosedRequest = true;
         } catch (const std::exception& error) {
@@ -224,7 +280,10 @@ int main(int argc, char** argv) {
             if (window) PostMessageW(window, WM_CLOSE, 0, 0);
         }
     });
-    TranslationWindow::Show(nullptr, bitmap);
+    auto owned=static_cast<HBITMAP>(CopyImage(bitmap,IMAGE_BITMAP,0,0,LR_CREATEDIBSECTION));
+    TranslationWindow::Show(nullptr, owned, {12,18,372,118},quickMode);
+    if (fixture) DestroyWindow(fixture);
+    DeleteObject(bitmap);
     driver.join();
     Check(Wait([&] { return completed == requests; }), "detached worker releases owned bitmap after close");
     if (failed) { std::cerr << failure << '\n'; return 1; }

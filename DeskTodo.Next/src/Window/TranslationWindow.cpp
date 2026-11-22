@@ -1,6 +1,8 @@
 #include "TranslationWindow.h"
 #include "Services/TranslationService.h"
 #include "TranslationWindowTheme.h"
+#include "TranslationOverlayWindow.h"
+#include <shellapi.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <richedit.h>
@@ -20,6 +22,8 @@ constexpr int OriginalId = 6205, ResultId = 6206, CopyId = 6207, ProviderId = 62
 constexpr int SwapId = 6209, OcrId = 6210, CopyOriginalId = 6211, CopyBothId = 6212;
 constexpr int SourceLabel = 6213, TargetLabel = 6214, StatusId = 6215, NoticeId = 6216;
 constexpr int ProviderLabel = 6217, OriginalLabel = 6219, ResultLabel = 6220, PreviewId = 6221;
+constexpr int OverlayId = 6222, EngineSettingsId = 6223;
+struct Capture { HBITMAP image; TranslationOverlayWindow::Anchor anchor; bool direct; };
 constexpr UINT_PTR PollTimer = 1;
 constexpr UINT_PTR AnimationTimer = 2;
 namespace Theme = TranslationTheme;
@@ -29,6 +33,8 @@ struct Work {
     std::atomic<bool> cancelled{false}, complete{false};
     bool success = false;
     bool fromBitmap = false;
+    std::atomic<bool> recognized{false};
+    std::vector<OcrService::TextRegion> lines;
     TranslationService::Result result;
     std::wstring error;
 };
@@ -37,12 +43,17 @@ struct Context {
     TranslationService::Settings settings;
     std::shared_ptr<Work> work;
     std::wstring detectedSource;
+    TranslationOverlayWindow::Anchor anchor;
+    std::vector<OcrService::TextRegion> lines;
+    TranslationService::Result document;
     Theme::Fonts fonts;
     Theme::Layout layout;
     Theme::State state = Theme::State::Idle;
     HBRUSH background = CreateSolidBrush(Theme::Background);
     HBRUSH surface = CreateSolidBrush(Theme::Surface);
     HWND tooltip = nullptr;
+    HWND quickStatus=nullptr;
+    bool direct=false, autoPlace=false;
     ULONG_PTR graphicsToken = 0;
     int hovered = 0;
     std::array<float, 32> hover{};
@@ -65,8 +76,7 @@ std::wstring Text(HWND window, int id) {
     HWND control = GetDlgItem(window, id);
     int length = GetWindowTextLengthW(control);
     std::wstring text(static_cast<size_t>(length) + 1, L'\0');
-    GetWindowTextW(control, text.data(), length + 1);
-    text.resize(length);
+    text.resize(GetWindowTextW(control, text.data(), length + 1));
     return text;
 }
 void Status(HWND window, const std::wstring& text, Theme::State state = Theme::State::Idle) {
@@ -122,11 +132,6 @@ void PaintSurface(HWND window, HDC dc, Context& context) {
     Theme::DrawIcon(dc, Theme::Icon::Translate, Pixels(context, {38, 34, 62, 58}), Theme::Surface);
     label(L"截图翻译", {88, 20, 400, 54}, context.fonts.heading, Theme::Text);
     label(L"识别、编辑与翻译，在一个窗口完成", {89, 57, 560, 76}, context.fonts.label, Theme::Muted);
-    if (l.width >= 850) {
-        Theme::Round(dc, Pixels(context, {l.width - 160, 33, l.width - 28, 63}), Scale(context, 15), Theme::TealSoft);
-        Theme::DrawIcon(dc, Theme::Icon::Shield, Pixels(context, {l.width - 147, 40, l.width - 131, 56}), Theme::Teal);
-        label(L"截图不上传", {l.width - 122, 34, l.width - 37, 62}, context.fonts.caption, Theme::Teal);
-    }
     panel(l.toolbar);
     panel(l.original, GetFocus() == GetDlgItem(window, OriginalId));
     panel(l.translated, GetFocus() == GetDlgItem(window, ResultId));
@@ -139,8 +144,8 @@ void PaintSurface(HWND window, HDC dc, Context& context) {
     label(L"可直接修改识别结果", {l.original.left + 22, baseline, l.original.right - 120, baseline + 20}, context.fonts.caption, Theme::Muted);
     label(std::to_wstring(GetWindowTextLengthW(GetDlgItem(window, OriginalId))) + L" 字符",
         {l.original.right - 120, baseline, l.original.right - 22, baseline + 20}, context.fonts.caption, Theme::Muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    const bool memory = SendDlgItemMessageW(window, ProviderId, CB_GETCURSEL, 0, 0) == 1;
-    label(memory ? L"由 MyMemory 提供翻译" : L"由 Google 翻译提供译文",
+    const auto provider = SendDlgItemMessageW(window, ProviderId, CB_GETCURSEL, 0, 0);
+    label(provider == 1 ? L"由 MyMemory 提供翻译" : (provider == 2 ? L"由 DeepL 提供译文" : (provider == 3 ? L"本地离线翻译" : L"由 Google 翻译提供译文")),
         {l.translated.left + 22, baseline, l.translated.right - 100, baseline + 20}, context.fonts.caption, Theme::Muted);
     label(std::to_wstring(GetWindowTextLengthW(GetDlgItem(window, ResultId))) + L" 字符",
         {l.translated.right - 110, baseline, l.translated.right - 22, baseline + 20}, context.fonts.caption, Theme::Muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -182,6 +187,8 @@ void PaintButton(HWND window, const DRAWITEMSTRUCT& item, Context& context) {
     if (id == OcrId) icon = Theme::Icon::Refresh;
     if (id == SwapId) icon = Theme::Icon::Swap;
     if (id == CancelId) icon = Theme::Icon::Close;
+    if (id == OverlayId) icon = Theme::Icon::Translate;
+    if (id == EngineSettingsId) icon = Theme::Icon::Shield;
     const auto caption = id == SwapId ? std::wstring{} : Text(window, id);
     auto old = SelectObject(item.hDC, context.fonts.strong);
     SIZE size{};
@@ -213,21 +220,6 @@ void PaintCombo(HWND combo, HDC dc, Context& context) {
     Theme::Label(dc, value, text, context.fonts.strong, enabled ? Theme::Text : Theme::Muted);
     const int x = rect.right - Scale(context, 24), y = (rect.bottom - Scale(context, 16)) / 2;
     Theme::DrawIcon(dc, Theme::Icon::Chevron, {x, y, x + Scale(context, 16), y + Scale(context, 16)}, Theme::Muted);
-}
-void PaintPlaceholder(HWND edit, HDC dc, Context& context) {
-    if (GetWindowTextLengthW(edit)) return;
-    RECT rect{};
-    GetClientRect(edit, &rect);
-    const bool result = GetDlgCtrlID(edit) == ResultId;
-    const bool busy = context.state == Theme::State::Busy;
-    std::wstring title = result ? L"译文将在这里呈现" : L"识别文字，也可以直接粘贴原文";
-    std::wstring subtitle = result ? L"选择目标语言，开始一次轻松的阅读。" : L"你可以修正识别结果，再重新翻译。";
-    if (busy) { title = result ? L"正在为你整理译文…" : L"正在识别截图中的文字…"; subtitle = L"请稍候，随时可以取消。"; }
-    if (result && context.state == Theme::State::Error) { title = L"暂时没能完成翻译"; subtitle = L"原文已保留，可切换引擎后重试。"; }
-    RECT line{Scale(context, 3), Scale(context, 9), rect.right - Scale(context, 5), Scale(context, 37)};
-    Theme::Label(dc, title, line, context.fonts.body, Theme::Muted);
-    line.top += Scale(context, 38); line.bottom += Scale(context, 45);
-    Theme::Label(dc, subtitle, line, context.fonts.label, Theme::Muted, DT_LEFT | DT_TOP | DT_WORDBREAK);
 }
 LRESULT CALLBACK ControlProc(HWND control, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
     auto& context = *reinterpret_cast<Context*>(data);
@@ -266,14 +258,9 @@ LRESULT CALLBACK ControlProc(HWND control, UINT message, WPARAM wp, LPARAM lp, U
             PAINTSTRUCT paint{}; HDC dc = BeginPaint(control, &paint);
             PaintCombo(control, dc, context); EndPaint(control, &paint); return 0;
         }
-        if (edit) {
-            const auto result = DefSubclassProc(control, message, wp, lp);
-            HDC dc = GetDC(control); PaintPlaceholder(control, dc, context); ReleaseDC(control, dc); return result;
-        }
         break;
     case WM_PRINTCLIENT:
         if (combo) { PaintCombo(control, reinterpret_cast<HDC>(wp), context); return 0; }
-        if (edit) { const auto result = DefSubclassProc(control, message, wp, lp); PaintPlaceholder(control, reinterpret_cast<HDC>(wp), context); return result; }
         break;
     case WM_NCDESTROY:
         RemoveWindowSubclass(control, ControlProc, 1);
@@ -286,13 +273,13 @@ void SetOriginal(HWND window, Context& context, const std::wstring& text, bool e
     SetDlgItemTextW(window, OriginalId, text.c_str());
     context.settingText = false;
     context.originalEdited = edited;
+    RedrawWindow(GetDlgItem(window,OriginalId),nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE);
     EnableWindow(GetDlgItem(window, CopyOriginalId), !text.empty());
 }
 void Notice(HWND window) {
-    const bool myMemory = SendDlgItemMessageW(window, ProviderId, CB_GETCURSEL, 0, 0) == 1;
-    SetDlgItemTextW(window, NoticeId, myMemory ?
-        L"仅发送原文至 MyMemory · 免费额度有限" :
-        L"仅发送原文至 Google 翻译" );
+    const auto provider = SendDlgItemMessageW(window, ProviderId, CB_GETCURSEL, 0, 0);
+    SetDlgItemTextW(window, NoticeId, provider == 1 ? L"仅发送原文至 MyMemory · 免费额度有限" :
+        (provider == 2 ? L"DeepL 官方 API · 仅发送文字" : (provider == 3 ? L"本地模型运行 · 不发送网络请求" : L"仅发送原文至 Google 翻译")));
     InvalidateRect(window, nullptr, FALSE);
 }
 void Layout(HWND window, Context& context) {
@@ -305,6 +292,8 @@ void Layout(HWND window, Context& context) {
         rect = Pixels(context, rect);
         MoveWindow(GetDlgItem(window, id), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, TRUE);
     };
+    move(OverlayId, {width-332, 32, width-180, 72});
+    move(EngineSettingsId, {width-168, 32, width-28, 72});
     const int field = (width - 96 - 224 - 60) / 3;
     int x = 48;
     move(SourceLabel, {x, 116, x + field, 134});
@@ -343,7 +332,7 @@ void Layout(HWND window, Context& context) {
     InvalidateRect(window, nullptr, FALSE);
 }
 void Busy(HWND window, bool busy) {
-    for (int id : {SourceId, TargetId, TranslateId, ProviderId, SwapId, OcrId})
+    for (int id : {SourceId, TargetId, TranslateId, ProviderId, SwapId, OcrId, EngineSettingsId})
         EnableWindow(GetDlgItem(window, id), !busy);
     SendDlgItemMessageW(window, OriginalId, EM_SETREADONLY, busy, 0);
     const auto* context = reinterpret_cast<Context*>(GetWindowLongPtrW(window, GWLP_USERDATA));
@@ -370,8 +359,38 @@ bool SelectLanguage(HWND window, int id, const std::wstring& code) {
 void ReadSettings(HWND window, Context& context) {
     context.settings.source = SelectedLanguage(window, SourceId);
     context.settings.target = SelectedLanguage(window, TargetId);
-    context.settings.provider = SendDlgItemMessageW(window, ProviderId, CB_GETCURSEL, 0, 0) == 1
-        ? TranslationService::Provider::MyMemory : TranslationService::Provider::Google;
+    context.settings.provider = static_cast<TranslationService::Provider>((std::max)(0LL, static_cast<long long>(SendDlgItemMessageW(window, ProviderId, CB_GETCURSEL, 0, 0))));
+}
+LRESULT CALLBACK QuickStatusProc(HWND control,UINT message,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data) {
+    if ((message==WM_KEYDOWN && wp==VK_ESCAPE) || message==WM_LBUTTONUP || message==WM_CLOSE) {
+        PostMessageW(reinterpret_cast<HWND>(data),WM_CLOSE,0,0); return 0;
+    }
+    if (message==WM_NCDESTROY) RemoveWindowSubclass(control,QuickStatusProc,1);
+    return DefSubclassProc(control,message,wp,lp);
+}
+void CloseQuickStatus(Context& context) {
+    if (context.quickStatus) DestroyWindow(context.quickStatus);
+    context.quickStatus=nullptr;
+}
+void Present(HWND window,Context& context) {
+    CloseQuickStatus(context);
+    if (context.direct) {
+        ShowWindow(window,SW_HIDE);
+        auto r=context.anchor.bounds;
+        MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&mi);
+        int w=(std::min<LONG>)(Scale(context,256),mi.rcWork.right-mi.rcWork.left),h=Scale(context,36);
+        int x=(std::clamp<LONG>)(r.left,mi.rcWork.left,mi.rcWork.right-w);
+        int y=(std::clamp<LONG>)(r.bottom+h+4<=mi.rcWork.bottom?r.bottom+4:r.top-h-4,mi.rcWork.top,mi.rcWork.bottom-h);
+        context.quickStatus=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,L"STATIC",L"正在识别选区…   Esc 取消",
+            WS_POPUP|WS_BORDER|SS_CENTER|SS_CENTERIMAGE|SS_NOTIFY,x,y,w,h,window,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if (context.quickStatus) {
+            SetWindowSubclass(context.quickStatus,QuickStatusProc,1,reinterpret_cast<DWORD_PTR>(window));
+            SendMessageW(context.quickStatus,WM_SETFONT,reinterpret_cast<WPARAM>(context.fonts.strong),TRUE);
+            ShowWindow(context.quickStatus,SW_SHOW); SetForegroundWindow(context.quickStatus); return;
+        }
+        context.direct=false;
+    }
+    ShowWindow(window,SW_SHOW); SetForegroundWindow(window);
 }
 void Start(HWND window, Context& context, bool forceOcr = false) {
     if (context.work) return;
@@ -388,11 +407,17 @@ void Start(HWND window, Context& context, bool forceOcr = false) {
     work->fromBitmap = needsOcr;
     try {
         // Workers own their input/result and never access HWNDs. Cancelled jobs cannot write back.
-        std::thread([work, image = std::move(image), original, settings = context.settings, needsOcr] {
+        std::thread([work, image = std::move(image), original, settings = context.settings, needsOcr, lines = context.lines, edited = context.originalEdited] {
             try {
                 work->success = needsOcr
-                    ? TranslationService::TranslateBitmap(image.get(), settings, work->result, work->error, work->cancelled)
-                    : TranslationService::TranslateText(original, settings, work->result, work->error, work->cancelled);
+                    ? TranslationService::TranslateBitmap(image.get(),settings,work->result,work->error,work->cancelled,{},
+                        [work](const std::vector<OcrService::TextRegion>& recognized) {
+                            work->lines=recognized;
+                            work->recognized.store(true);
+                        })
+                    : (!edited && !lines.empty()
+                        ? TranslationService::TranslateRegions(lines,settings,work->result,work->error,work->cancelled)
+                        : TranslationService::TranslateText(original,settings,work->result,work->error,work->cancelled));
             } catch (...) { work->error = L"翻译失败，请稍后重试。"; }
             work->complete = true;
         }).detach();
@@ -400,17 +425,25 @@ void Start(HWND window, Context& context, bool forceOcr = false) {
     std::wstring ignored;
     TranslationService::SaveSettings(context.settings, ignored);
     context.work = std::move(work);
+    if (needsOcr) { context.lines.clear(); SetOriginal(window,context,L""); }
+    context.document={};
     Busy(window, true);
     SetDlgItemTextW(window, OriginalLabel, L"原文");
     SetDlgItemTextW(window, ResultId, L"");
     EnableWindow(GetDlgItem(window, CopyId), FALSE);
     EnableWindow(GetDlgItem(window, CopyBothId), FALSE);
-    Status(window, needsOcr ? L"正在识别并翻译截图…" : L"正在翻译原文…", Theme::State::Busy);
+    const bool canPlace=needsOcr || (!context.originalEdited && !context.lines.empty());
+    EnableWindow(GetDlgItem(window, OverlayId),canPlace);
+    SetDlgItemTextW(window,OverlayId,L"完成后贴译");
+    Status(window, needsOcr ? L"正在本地识别截图…" : L"正在翻译原文…", Theme::State::Busy);
     SetTimer(window, PollTimer, 60, nullptr);
 }
 void Cancel(HWND window, Context& context) {
     if (context.work) context.work->cancelled = true;
     context.work.reset();
+    context.autoPlace=false;
+    SetDlgItemTextW(window,OverlayId,L"原位贴译");
+    EnableWindow(GetDlgItem(window,OverlayId),FALSE);
     KillTimer(window, PollTimer);
     Busy(window, false);
     Status(window, L"已取消翻译。");
@@ -436,6 +469,7 @@ void ClearTranslation(HWND window) {
     SetDlgItemTextW(window, ResultId, L"");
     EnableWindow(GetDlgItem(window, CopyId), FALSE);
     EnableWindow(GetDlgItem(window, CopyBothId), FALSE);
+    EnableWindow(GetDlgItem(window, OverlayId), FALSE);
 }
 void Swap(HWND window, Context& context) {
     ReadSettings(window, context);
@@ -444,6 +478,8 @@ void Swap(HWND window, Context& context) {
         Status(window, L"请先完成一次翻译，或手动选择源语言后再交换。"); return;
     }
     SelectLanguage(window, SourceId, context.settings.target);
+    context.lines.clear(); context.document={};
+    EnableWindow(GetDlgItem(window, OverlayId), FALSE);
     auto original = Text(window, OriginalId), translated = Text(window, ResultId);
     context.detectedSource.clear();
     if (!translated.empty()) {
@@ -486,6 +522,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         }
         SelectLanguage(window, SourceId, context->settings.source);
         SelectLanguage(window, TargetId, context->settings.target);
+        control(OverlayId,L"BUTTON",L"原位贴译",0);
+        control(EngineSettingsId,L"BUTTON",L"引擎设置",0);
         control(SwapId, L"BUTTON", L"交换语言", 0);
         control(TranslateId, L"BUTTON", L"开始翻译", 0);
         control(CancelId, L"BUTTON", L"取消", 0);
@@ -493,7 +531,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         HWND provider = control(ProviderId, L"COMBOBOX", L"", comboStyle);
         SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Google 翻译"));
         SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MyMemory"));
-        SendMessageW(provider, CB_SETCURSEL, context->settings.provider == TranslationService::Provider::MyMemory ? 1 : 0, 0);
+        SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DeepL 官方"));
+        SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"离线中英"));
+        SendMessageW(provider, CB_SETCURSEL, static_cast<int>(context->settings.provider), 0);
         control(NoticeId, L"STATIC", L"", SS_CENTERIMAGE | SS_ENDELLIPSIS);
         Notice(window);
         control(PreviewId, L"STATIC", L"", SS_OWNERDRAW);
@@ -514,7 +554,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         ApplyFonts(window, *context);
         Busy(window, false);
         SetDlgItemTextW(window, TranslateId, L"开始翻译");
-        for (int id : {CopyId, CopyOriginalId, CopyBothId}) EnableWindow(GetDlgItem(window, id), FALSE);
+        for (int id : {CopyId, CopyOriginalId, CopyBothId, OverlayId}) EnableWindow(GetDlgItem(window, id), FALSE);
         context->tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
             WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
             CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -528,7 +568,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         };
         tip(SwapId, L"交换原文与译文的语言");
         tip(OcrId, L"重新读取截图文字，替换当前原文");
-        tip(ProviderId, L"无需账号或密钥。仅发送识别出的文字；MyMemory 的免费额度有限。");
+        tip(ProviderId, L"Google / MyMemory 无需密钥；DeepL 使用官方 API 密钥。离线模式已准备中英双向本地模型，不发送网络请求。");
+        tip(OverlayId, L"逐行覆盖原文。单击对照原图，右键可复位或复制，Esc 返回。需要核对的行会保留原文。");
+        tip(EngineSettingsId, L"配置 DeepL 官方 API 密钥。离线模式需先准备本地模型。");
         tip(CopyBothId, L"复制原文和译文，方便整理与分享");
         Layout(window, *context);
         return 0;
@@ -592,7 +634,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         if (item.CtlID == StatusId) {
             FillRect(item.hDC, &item.rcItem, context->background);
             const auto state = context->state;
-            const COLORREF color = state == Theme::State::Error ? Theme::Error : Theme::Teal;
+            const COLORREF color = state == Theme::State::Error ? Theme::Error : (state == Theme::State::Warning ? Theme::Orange : Theme::Teal);
             const RECT icon = Pixels(*context, {1, 8, 17, 24});
             if (state == Theme::State::Busy) {
                 Gdiplus::Graphics graphics(item.hDC);
@@ -606,7 +648,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 (state == Theme::State::Success ? Theme::Icon::Check : Theme::Icon::Shield), icon, color);
             RECT text = item.rcItem; text.left += Scale(*context, 26);
             Theme::Label(item.hDC, Text(window, StatusId), text, context->fonts.caption,
-                state == Theme::State::Error ? Theme::Error : Theme::Muted);
+                state == Theme::State::Error || state == Theme::State::Warning ? color : Theme::Muted);
             return TRUE;
         }
         if (item.CtlID != PreviewId) break;
@@ -631,17 +673,77 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND:
         switch (LOWORD(wp)) {
+        case OverlayId: {
+            std::wstring error;
+            if (!IsWindowEnabled(GetDlgItem(window,OverlayId))) return 0;
+            if (context->work) {
+                context->autoPlace=!context->autoPlace;
+                SetDlgItemTextW(window,OverlayId,context->autoPlace?L"取消自动贴译":L"完成后贴译");
+                return 0;
+            }
+            CloseQuickStatus(*context);
+            size_t retained=0;
+            bool comparison=false;
+            const auto originalImage=context->image;
+            const bool shown=TranslationOverlayWindow::Show(window,originalImage.get(),context->document.regions,
+                context->anchor,error,&retained,&comparison);
+            if (!IsWindow(window) || context->image!=originalImage) return 0;
+            if (context->direct) {
+                if (shown && !comparison) { DestroyWindow(window); return 0; }
+                context->direct=false; Present(window,*context);
+            }
+            if (!shown) Status(window,error,Theme::State::Error);
+            else if (retained==context->document.regions.size())
+                Status(window,L"已用选区阅读框显示完整译文。",Theme::State::Success);
+            else if (retained)
+                Status(window,L"贴译中有 "+std::to_wstring(retained)+L" 处保留原文，完整译文见右侧。",Theme::State::Warning);
+            return 0;
+        }
+        case EngineSettingsId: {
+            struct alignas(DWORD) Template { DLGTEMPLATE dialog{}; WORD menu=0,windowClass=0,title=0; } data;
+            data.dialog.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_CENTER;
+            data.dialog.cx=300; data.dialog.cy=110;
+            DialogBoxIndirectParamW(GetModuleHandleW(nullptr),&data.dialog,window,
+                [](HWND dialog,UINT msg,WPARAM w,LPARAM l)->INT_PTR {
+                    if (msg==WM_INITDIALOG) {
+                        SetWindowLongPtrW(dialog,GWLP_USERDATA,l); SetWindowTextW(dialog,L"DeepL 官方 API 设置");
+                        RECT r{}; GetClientRect(dialog,&r);
+                        auto child=[&](const wchar_t* cls,const wchar_t* text,DWORD style,int x,int y,int width,int height,int id) {
+                            HWND c=CreateWindowExW(cls==std::wstring(L"EDIT")?WS_EX_CLIENTEDGE:0,cls,text,WS_CHILD|WS_VISIBLE|style,x,y,width,height,dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),nullptr,nullptr);
+                            SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),TRUE); return c;
+                        };
+                        child(L"STATIC",L"填写 DeepL API 密钥（Free / Pro 均可）。密钥将加密保存。",0,18,15,r.right-36,36,100);
+                        HWND edit=child(L"EDIT",L"",WS_TABSTOP|ES_PASSWORD|ES_AUTOHSCROLL,18,58,r.right-36,28,101);
+                        SendMessageW(edit,EM_SETLIMITTEXT,512,0);
+                        auto* ctx=reinterpret_cast<Context*>(l); SetWindowTextW(edit,ctx->settings.deeplKey.c_str());
+                        child(L"BUTTON",L"保存",WS_TABSTOP|BS_DEFPUSHBUTTON,r.right-190,106,78,30,IDOK);
+                        child(L"BUTTON",L"取消",WS_TABSTOP,r.right-100,106,78,30,IDCANCEL);
+                        return TRUE;
+                    }
+                    if (msg==WM_COMMAND && LOWORD(w)==IDOK) {
+                        wchar_t key[513]{}; GetDlgItemTextW(dialog,101,key,513); std::wstring error;
+                        if (!TranslationService::SaveDeepLKey(key,error)) { MessageBoxW(dialog,error.c_str(),L"DeepL",MB_OK|MB_ICONINFORMATION); return TRUE; }
+                        reinterpret_cast<Context*>(GetWindowLongPtrW(dialog,GWLP_USERDATA))->settings.deeplKey=key;
+                        SecureZeroMemory(key,sizeof(key)); EndDialog(dialog,IDOK); return TRUE;
+                    }
+                    if ((msg==WM_COMMAND&&LOWORD(w)==IDCANCEL)||msg==WM_CLOSE) { EndDialog(dialog,IDCANCEL); return TRUE; }
+                    return FALSE;
+                },reinterpret_cast<LPARAM>(context));
+            return 0;
+        }
         case TranslateId: Start(window, *context); return 0;
         case OcrId: Start(window, *context, true); return 0;
         case CancelId: Cancel(window, *context); return 0;
         case IDCANCEL:
-            if (context->work) Cancel(window, *context);
+            if (context->direct) DestroyWindow(window);
+            else if (context->work) Cancel(window, *context);
             else DestroyWindow(window);
             return 0;
         case CopyId: case CopyOriginalId: case CopyBothId: Copy(window, LOWORD(wp)); return 0;
         case SwapId: Swap(window, *context); return 0;
         case SourceId:
             if (HIWORD(wp) == CBN_SELCHANGE) {
+                context->lines.clear(); context->document={};
                 if (!context->originalEdited) SetOriginal(window, *context, L"");
                 context->detectedSource.clear();
                 ClearTranslation(window);
@@ -659,6 +761,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case OriginalId:
             if (HIWORD(wp) == EN_CHANGE && !context->settingText) {
                 context->originalEdited = true;
+                context->lines.clear();
+                context->document = {};
+                EnableWindow(GetDlgItem(window, OverlayId), FALSE);
                 context->detectedSource.clear();
                 ClearTranslation(window);
                 EnableWindow(GetDlgItem(window, CopyOriginalId), !Text(window, OriginalId).empty());
@@ -682,22 +787,34 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             const bool busy = context->state == Theme::State::Busy;
             if (busy) {
                 InvalidateRect(GetDlgItem(window, StatusId), nullptr, FALSE);
-                if (!GetWindowTextLengthW(GetDlgItem(window, ResultId))) InvalidateRect(GetDlgItem(window, ResultId), nullptr, FALSE);
             }
             if (!changing && !busy) KillTimer(window, AnimationTimer);
             return 0;
         }
+        if (wp == PollTimer && context->work && context->work->recognized.exchange(false)) {
+            context->lines=context->work->lines;
+            std::wstring text;
+            for (const auto& line:context->lines) { if (!text.empty()) text+=L"\r\n"; text+=line.text; }
+            SetOriginal(window,*context,text);
+            if (context->quickStatus) SetWindowTextW(context->quickStatus,L"已识别，正在翻译…   Esc 取消");
+            Status(window,L"已识别 "+std::to_wstring(context->lines.size())+L" 处文字，正在翻译…",Theme::State::Busy);
+        }
         if (wp == PollTimer && context->work && context->work->complete.load()) {
             auto work = std::move(context->work);
+            if (work->fromBitmap) context->lines=work->lines;
             KillTimer(window, PollTimer);
             if (!work->cancelled && !work->result.original.empty())
                 SetOriginal(window, *context, work->result.original, !work->fromBitmap && context->originalEdited);
             if (work->success && !work->cancelled) {
+                context->document = work->result;
+                bool placeable=!context->document.regions.empty();
+                EnableWindow(GetDlgItem(window, OverlayId), placeable);
                 context->detectedSource = work->result.source;
                 SetDlgItemTextW(window, ResultId, work->result.translated.c_str());
                 EnableWindow(GetDlgItem(window, CopyId), TRUE);
                 EnableWindow(GetDlgItem(window, CopyBothId), TRUE);
-                Status(window, L"翻译完成。可编辑原文、切换语言或复制对照。", Theme::State::Success);
+                Status(window, work->result.warnings.empty() ? L"翻译完成。识别 " + std::to_wstring(work->result.ocrMs) + L" ms · 翻译 " + std::to_wstring(work->result.translationMs) + L" ms" :
+                    work->result.warnings.front()+L" 待核对处保留原文。", work->result.warnings.empty() ? Theme::State::Success : Theme::State::Warning);
                 if (context->settings.source == L"auto") for (const auto& language : TranslationService::Languages()) {
                     if (work->result.source == language.code) {
                         SetDlgItemTextW(window, OriginalLabel, (L"原文 · " + std::wstring(language.name)).c_str());
@@ -707,22 +824,43 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             } else {
                 SetDlgItemTextW(window, TranslateId, L"重试翻译");
                 Status(window, work->error, Theme::State::Error);
+                EnableWindow(GetDlgItem(window,OverlayId),FALSE);
             }
             Busy(window, false);
+            SetDlgItemTextW(window,OverlayId,L"原位贴译");
+            if ((context->autoPlace || context->direct) && work->success && !work->result.regions.empty()) {
+                PostMessageW(window,WM_COMMAND,OverlayId,0);
+            } else if (context->direct) {
+                context->direct=false; Present(window,*context);
+            }
+            context->autoPlace=false;
             InvalidateRect(window, nullptr, FALSE);
         }
         return 0;
-    case ReplaceImage:
+    case ReplaceImage: {
+        auto& capture=*reinterpret_cast<const Capture*>(lp);
+        for (HWND owned=GetWindow(window,GW_HWNDFIRST); owned; owned=GetWindow(owned,GW_HWNDNEXT)) {
+            if (GetWindow(owned,GW_OWNER)==window) {
+                wchar_t name[64]{}; GetClassNameW(owned,name,64);
+                if (wcscmp(name,L"DeskTodoTranslationOverlay")==0) { DestroyWindow(owned); break; }
+            }
+        }
         Cancel(window, *context);
-        context->image = Bitmap(reinterpret_cast<HBITMAP>(lp), [](HBITMAP bitmap) { DeleteObject(bitmap); });
+        context->anchor=capture.anchor; context->document={}; context->lines.clear();
+        context->direct=capture.direct;
+        context->image = Bitmap(capture.image, [](HBITMAP bitmap) { DeleteObject(bitmap); });
         SetOriginal(window, *context, L"");
         context->detectedSource.clear();
         ClearTranslation(window);
         Layout(window, *context);
+        Present(window,*context);
         Start(window, *context);
+        if (context->direct && !context->work) { context->direct=false; Present(window,*context); }
         return 0;
+    }
     case WM_CLOSE: DestroyWindow(window); return 0;
     case WM_DESTROY:
+        CloseQuickStatus(*context);
         if (context->work) context->work->cancelled = true;
         KillTimer(window, PollTimer);
         KillTimer(window, AnimationTimer);
@@ -733,12 +871,19 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(window, message, wp, lp);
 }
 }
-void TranslationWindow::Show(HWND owner, HBITMAP screenshot) {
+bool TranslationWindow::HandleQuickHotkey() {
+    if (!activeWindow || !IsWindow(activeWindow)) return false;
+    HWND overlay=FindWindowW(L"DeskTodoTranslationOverlay",nullptr);
+    if (overlay && GetWindow(overlay,GW_OWNER)==activeWindow) { PostMessageW(overlay,WM_KEYDOWN,VK_SPACE,0); return true; }
+    const auto* ctx=reinterpret_cast<Context*>(GetWindowLongPtrW(activeWindow,GWLP_USERDATA));
+    if (ctx && ctx->quickStatus) { SetForegroundWindow(ctx->quickStatus); return true; }
+    return false;
+}
+void TranslationWindow::Show(HWND owner, HBITMAP screenshot, RECT screenSelection,bool direct) {
     if (!screenshot) return;
+    Capture capture{screenshot,TranslationOverlayWindow::CaptureAnchor(screenSelection),direct};
     if (activeWindow && IsWindow(activeWindow)) {
-        SendMessageW(activeWindow, ReplaceImage, 0, reinterpret_cast<LPARAM>(screenshot));
-        ShowWindow(activeWindow, SW_RESTORE);
-        SetForegroundWindow(activeWindow);
+        SendMessageW(activeWindow, ReplaceImage, 0, reinterpret_cast<LPARAM>(&capture));
         return;
     }
     static HMODULE richEditModule = LoadLibraryW(L"Msftedit.dll");
@@ -748,6 +893,8 @@ void TranslationWindow::Show(HWND owner, HBITMAP screenshot) {
     Context context;
     context.image = Bitmap(screenshot, [](HBITMAP bitmap) { DeleteObject(bitmap); });
     context.settings = TranslationService::LoadSettings();
+    context.anchor = capture.anchor;
+    context.direct=direct;
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -784,9 +931,9 @@ void TranslationWindow::Show(HWND owner, HBITMAP screenshot) {
     }
     activeWindow = window;
     if (owner) EnableWindow(owner, FALSE);
-    ShowWindow(window, SW_SHOW);
-    SetForegroundWindow(window);
+    Present(window,context);
     Start(window, context);
+    if (context.direct && !context.work) { context.direct=false; Present(window,context); }
     MSG message{};
     int status = 0;
     while (IsWindow(window) && (status = GetMessageW(&message, nullptr, 0, 0)) > 0) {

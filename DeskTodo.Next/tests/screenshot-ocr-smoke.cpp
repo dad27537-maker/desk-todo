@@ -36,7 +36,9 @@ void OcrResultWindow::Show(HWND, const std::wstring& text, const std::wstring&) 
     ++resultsShown;
     shownText = text;
 }
-void TranslationWindow::Show(HWND, HBITMAP bitmap) {
+bool quickTranslationShown=false;
+void TranslationWindow::Show(HWND, HBITMAP bitmap, RECT,bool direct) {
+    quickTranslationShown=direct;
     BITMAP details{};
     Require(GetObjectW(bitmap, sizeof(details), &details) && details.bmWidth == 65 &&
             details.bmHeight == 43, "translation receives the selected screenshot");
@@ -62,6 +64,12 @@ struct ScreenshotOcrTestAccess {
         Require(tool.captureWindow_ != nullptr, "create hidden capture window");
     }
     static void Start(ScreenshotTool& tool, CaptureAction action = CaptureAction::Ocr) { tool.ExecuteCaptureAction(action); }
+    static void Quick(ScreenshotTool& tool,bool onRelease) {
+        if (onRelease) {
+            tool.directTranslation_=true; tool.selectionReady_=false;
+            Mouse(tool,WM_LBUTTONDOWN,0,0); Mouse(tool,WM_LBUTTONUP,65,43);
+        } else SendMessageW(tool.captureWindow_,WM_KEYDOWN,'T',0);
+    }
     static void Cancel(ScreenshotTool& tool) { tool.CancelCapture(); }
     static bool Pending(ScreenshotTool& tool) { return tool.ocrWork_ != nullptr; }
     static void Mouse(ScreenshotTool& tool, UINT message, LONG x, LONG y) {
@@ -272,6 +280,14 @@ int main() {
             ScreenshotOcrTestAccess::Prepare(tool);
             ScreenshotOcrTestAccess::Start(tool, CaptureAction::Translate);
             Require(translationsShown == 1 && calls == 3, "translation opens independently of local OCR");
+        }
+        for (bool onRelease : {false,true}) {
+            ScreenshotTool tool(GetModuleHandleW(nullptr));
+            ScreenshotOcrTestAccess::Prepare(tool,{0,0,100,80});
+            if (!onRelease) { ScreenshotOcrTestAccess::Cancel(tool); ScreenshotOcrTestAccess::Prepare(tool); }
+            quickTranslationShown=false;
+            ScreenshotOcrTestAccess::Quick(tool,onRelease);
+            Require(quickTranslationShown,"selection release and T both request direct overlay");
         }
         CoUninitialize();
         std::cout << "Screenshot passed: first-drag selection, eight resize handles, bounds, annotation preservation, resized export, save picker, cancel, chosen Unicode path, OCR, LaTeX, translation handoff.\n";

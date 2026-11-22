@@ -80,10 +80,11 @@ public:
         if (characters_.size() < 1000) throw std::runtime_error("OCR model dictionary is invalid");
     }
 
-    std::wstring Recognize(HBITMAP bitmap) {
+    std::wstring Recognize(HBITMAP bitmap, std::vector<OcrService::TextRegion>* regions) {
         cv::Mat image = ReadBitmap(bitmap);
         if (image.empty()) throw std::runtime_error("Invalid OCR bitmap");
         if (image.total() > 64ull * 1024 * 1024) throw std::runtime_error("OCR image exceeds 64 megapixels");
+        const int originalWidth = image.cols, originalHeight = image.rows;
         // Preserve antialiasing; hard binarization damages small Chinese strokes.
         cv::Mat gray;
         cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
@@ -94,9 +95,9 @@ public:
                          cv::mean(gray.col(0))[0] + cv::mean(gray.col(gray.cols - 1))[0]) / 4;
         if (border < 100) cv::bitwise_not(image, image);
         const double scale = (std::min)(4.0, (std::max)(1.0, 160.0 / (std::min)(image.rows, image.cols)));
-        // Bound intermediate memory as well as the original capture size.
         if (scale > 1 && image.total() * scale * scale < 16 * 1024 * 1024)
             cv::resize(image, image, {}, scale, scale, cv::INTER_CUBIC);
+        const double scaleX = image.cols / static_cast<double>(originalWidth), scaleY = image.rows / static_cast<double>(originalHeight);
         cv::copyMakeBorder(image, image, 16, 16, 16, 16, cv::BORDER_CONSTANT, cv::Scalar(255, 255, 255));
         auto boxes = Detect(image);
         std::stable_sort(boxes.begin(), boxes.end(), [](const TextBox& a, const TextBox& b) {
@@ -131,13 +132,28 @@ public:
                 text += sameRow ? L" " : L"\r\n";
             }
             text += line.text;
+            if (regions) {
+                RECT bounds{(std::max)(0L, static_cast<LONG>(std::floor((box.bounds.x - 16) / scaleX))),
+                    (std::max)(0L, static_cast<LONG>(std::floor((box.bounds.y - 16) / scaleY))),
+                    (std::min)(static_cast<LONG>(originalWidth), static_cast<LONG>(std::ceil((box.bounds.x + box.bounds.width - 16) / scaleX))),
+                    (std::min)(static_cast<LONG>(originalHeight), static_cast<LONG>(std::ceil((box.bounds.y + box.bounds.height - 16) / scaleY)))};
+                const auto edge=box.points[1]-box.points[0];
+                if (std::abs(edge.y)>std::abs(edge.x)*.15 || box.bounds.height>box.bounds.width*1.5)
+                    bounds={};
+                regions->push_back({bounds, line.text, line.confidence});
+            }
             previous = box.bounds;
         }
         // A tiny selection may contain a single text line that the detector
         // misses. Read the whole crop, but do not flatten multiline captures.
         if (text.empty() && image.rows <= 400 && image.cols >= image.rows / 2) {
             auto line = ReadLine(image);
-            if (line.confidence >= 0.7f) text = line.text;
+            if (line.confidence >= 0.7f) {
+                text = line.text;
+                // The fallback reads the whole crop without detecting a line.
+                // Preserve its text but never present the entire image as its bounds.
+                if (regions) regions->push_back({{}, line.text, line.confidence});
+            }
         }
         return text;
     }
@@ -281,16 +297,17 @@ private:
 }
 #endif
 
-bool PaddleOcrService::RecognizeBitmap(HBITMAP bitmap, std::wstring& text, std::wstring& error) {
+static bool RecognizeImpl(HBITMAP bitmap, std::wstring& text, std::wstring& error, std::vector<OcrService::TextRegion>* regions) {
     text.clear();
     error.clear();
+    if (regions) regions->clear();
 #if defined(DESKTODO_HAS_PADDLE_OCR)
     try {
         static std::mutex mutex;
         static std::unique_ptr<Engine> engine;
         std::lock_guard<std::mutex> lock(mutex);
         if (!engine) engine = std::make_unique<Engine>();
-        text = engine->Recognize(bitmap);
+        text = engine->Recognize(bitmap, regions);
         if (text.empty()) error = L"截图中没有识别到文字。";
         return !text.empty();
     } catch (const std::exception& exception) {
@@ -302,4 +319,11 @@ bool PaddleOcrService::RecognizeBitmap(HBITMAP bitmap, std::wstring& text, std::
     error = L"当前构建未包含本地高精度 OCR。";
 #endif
     return false;
+}
+
+bool PaddleOcrService::RecognizeBitmap(HBITMAP bitmap, std::wstring& text, std::wstring& error) {
+    return RecognizeImpl(bitmap, text, error, nullptr);
+}
+bool PaddleOcrService::RecognizeRegions(HBITMAP bitmap, std::wstring& text, std::wstring& error, std::vector<OcrService::TextRegion>& regions) {
+    return RecognizeImpl(bitmap, text, error, &regions);
 }

@@ -21,6 +21,7 @@
 #include "Components/BlackHole/BlackHoleBackground.h"
 #include "Window/BlackHoleSettingsWindow.h"
 #include "Window/ScreenshotTool.h"
+#include "Window/TranslationWindow.h"
 #include <windowsx.h>
 #include <dbt.h>
 #include <filesystem>
@@ -512,6 +513,8 @@ bool DesktopOverlayWindow::Create(HINSTANCE hInst) {
     RegisterHotKey(hwnd, 1003, MOD_CONTROL | MOD_SHIFT, 'N');
     RegisterHotKey(hwnd, 1004, MOD_CONTROL | MOD_SHIFT, 'L');
     RegisterScreenshotHotkey();
+    const bool directKey=RegisterHotKey(hwnd,1006,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'T')==TRUE;
+    SetPropW(hwnd,L"DeskTodoQuickTranslateKey",reinterpret_cast<HANDLE>(static_cast<INT_PTR>(directKey)));
     CreateTrayIcon(hInst);
     pomodoroWidget->RestoreIfVisible();
     todoWidget->RestoreIfVisible();
@@ -667,6 +670,8 @@ void DesktopOverlayWindow::Destroy() {
         UnregisterHotKey(hwnd, 1003);
         UnregisterHotKey(hwnd, 1004);
         UnregisterScreenshotHotkey();
+        UnregisterHotKey(hwnd,1006);
+        RemovePropW(hwnd,L"DeskTodoQuickTranslateKey");
     }
     if (tooltipService) tooltipService->Destroy();
     if (pomodoroWidget) {
@@ -1121,8 +1126,9 @@ bool DesktopOverlayWindow::RequestExit() {
     return true;
 }
 
-void DesktopOverlayWindow::StartScreenshotCaptureSoon() {
+void DesktopOverlayWindow::StartScreenshotCaptureSoon(bool directTranslation) {
     if (!hwnd || !screenshotTool) return;
+    directTranslationCapture=directTranslation;
     // Starting on the next composition frame prevents the destroyed settings
     // button from being copied into the screen bitmap. An arrow is forced now
     // so the user never sees the previous button's busy cursor while waiting.
@@ -4045,7 +4051,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         } else if (wp == CAPTURE_START_TIMER_ID) {
             KillTimer(hwnd, CAPTURE_START_TIMER_ID);
             SetCursor(LoadCursorW(nullptr, IDC_CROSS));
-            if (screenshotTool) screenshotTool->StartCapture();
+            if (screenshotTool) screenshotTool->StartCapture(directTranslationCapture);
         }
         return 0;
     }
@@ -4233,6 +4239,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1003) ExecuteCommand(AppCommand::NewFence);
         if (wp == 1004) ExecuteCommand(AppCommand::ToggleLock);
         if (wp == 1005) StartScreenshotCaptureSoon();
+        if (wp == 1006 && !TranslationWindow::HandleQuickHotkey()) StartScreenshotCaptureSoon(true);
         return 0;
 
     case WM_CLOSE:

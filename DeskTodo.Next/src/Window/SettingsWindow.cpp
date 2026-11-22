@@ -517,6 +517,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             208, 32, 470, 30, window);
         AddControl(context, 4, L"STATIC", L"框选后可复制、保存 PNG、贴图到桌面，支持 Ctrl+Shift+A", 0,
             208, 78, 470, 36, window);
+        AddControl(context,4,L"STATIC",GetPropW(FindWindowW(L"DeskTodoNext_Overlay",nullptr),L"DeskTodoQuickTranslateKey")
+            ? L"原位贴译：Ctrl + Alt + T 后框选，空格切换原图。"
+            : L"Ctrl + Alt + T 已被占用。普通截图框选后按 T 可直接贴译。",
+            0,226,298,446,52,window);
         AddControl(context, 4, L"STATIC", L"\u622a\u56fe\u5feb\u6377\u952e", 0,
             226, 150, 180, 32, window);
         context->screenshotHotkeyEdit = AddControl(context, 4, HOTKEY_CLASSW, L"",

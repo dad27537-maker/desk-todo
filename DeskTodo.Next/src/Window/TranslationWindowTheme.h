@@ -19,7 +19,7 @@ inline constexpr COLORREF TealSoft = RGB(231, 246, 240);
 inline constexpr COLORREF Orange = RGB(194, 65, 12);
 inline constexpr COLORREF Error = RGB(180, 48, 48);
 
-enum class State { Idle, Busy, Success, Error };
+enum class State { Idle, Busy, Success, Error, Warning };
 enum class Icon { Translate, Copy, Swap, Refresh, Shield, Document, Check, Close, Chevron };
 
 struct Fonts {

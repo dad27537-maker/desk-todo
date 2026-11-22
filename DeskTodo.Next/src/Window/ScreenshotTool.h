@@ -24,7 +24,7 @@ public:
     explicit ScreenshotTool(HINSTANCE instance);
     ~ScreenshotTool();
 
-    bool StartCapture();
+    bool StartCapture(bool directTranslation=false);
     void Destroy();
 
 private:
@@ -63,6 +63,8 @@ private:
     POINT cursorPosition_{};
     bool cursorPositionValid_ = false;
     bool selecting_ = false;
+    bool directTranslation_=false;
+    HWND hiddenEditor_=nullptr;
     bool selectionReady_ = false;
     bool pinDragging_ = false;
     POINT pinDragStart_{};

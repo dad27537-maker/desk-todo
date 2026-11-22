@@ -114,13 +114,15 @@ bool UsesPaddleAlphabet(const std::wstring& tag) {
 
 static bool RecognizeWindowsBitmap(HBITMAP bitmap, std::wstring& text,
                                     std::wstring& error,
-                                    const std::wstring& languageTag = {}) {
+                                    const std::wstring& languageTag = {}, std::vector<OcrService::TextRegion>* regions = nullptr) {
     text.clear();
     error.clear();
     if (!bitmap) {
         error = L"截图位图无效。";
         return false;
     }
+    BITMAP original{}; GetObjectW(bitmap, sizeof(original), &original);
+    if (regions) regions->clear();
     RuntimeScope runtime;
     if (!runtime.Ready()) {
         error = L"无法初始化 Windows OCR。";
@@ -248,6 +250,39 @@ static bool RecognizeWindowsBitmap(HBITMAP bitmap, std::wstring& text,
             for (const auto& line : result.Lines()) {
                 if (!text.empty()) text += L"\r\n";
                 text += line.Text().c_str();
+                if (regions && line.Words().Size()) {
+                    // Windows can return words from both columns as one line.
+                    // Keep its original spacing within each contiguous run.
+                    const std::wstring originalLine=line.Text().c_str();
+                    const double sx=(width-32.0)/original.bmWidth, sy=(height-32.0)/original.bmHeight;
+                    const auto angle=result.TextAngle();
+                    const bool horizontal=!angle || std::abs(angle.Value())<=8;
+                    std::wstring run;
+                    RECT runBounds{}, previous{};
+                    size_t offset=0;
+                    auto flush=[&] {
+                        if (!run.empty()) regions->push_back({horizontal ? runBounds : RECT{},run,1.f});
+                        run.clear(); runBounds={};
+                    };
+                    for (const auto& word:line.Words()) {
+                        auto box=word.BoundingRect();
+                        RECT r{(std::max)(0L,static_cast<LONG>(std::floor((box.X-16)/sx))),
+                            (std::max)(0L,static_cast<LONG>(std::floor((box.Y-16)/sy))),
+                            (std::min)(original.bmWidth,static_cast<LONG>(std::ceil((box.X+box.Width-16)/sx))),
+                            (std::min)(original.bmHeight,static_cast<LONG>(std::ceil((box.Y+box.Height-16)/sy)))};
+                        const auto gap=(std::max)(r.left-previous.right,previous.left-r.right);
+                        const auto height=(std::max)(r.bottom-r.top,previous.bottom-previous.top);
+                        if (!run.empty() && gap>(std::max)(12L,height*2)) flush();
+                        std::wstring token=word.Text().c_str();
+                        size_t at=originalLine.find(token,offset);
+                        if (!run.empty()) run+=at==originalLine.npos ? L" " : originalLine.substr(offset,at-offset);
+                        run+=token;
+                        if (at!=originalLine.npos) offset=at+token.size();
+                        UnionRect(&runBounds,&runBounds,&r);
+                        previous=r;
+                    }
+                    flush();
+                }
             }
             if (!text.empty()) break;
         }
@@ -415,4 +450,15 @@ bool OcrService::RecognizeLatexBitmap(HBITMAP bitmap, std::wstring& text,
     if (!RecognizeBitmap(bitmap, recognized, error)) return false;
     text = ConvertTextToLatex(recognized);
     return !text.empty();
+}
+
+bool OcrService::RecognizeRegionsForLanguage(HBITMAP bitmap, std::wstring& text, std::wstring& error,
+    const std::wstring& languageTag, std::vector<TextRegion>& regions) {
+    regions.clear(); text.clear(); error.clear();
+    if (!bitmap) { error = L"截图位图无效。"; return false; }
+    auto tag = LowerLanguageTag(languageTag);
+    if (tag.empty() || tag == L"auto" || UsesPaddleAlphabet(tag)) {
+        if (PaddleOcrService::RecognizeRegions(bitmap, text, error, regions)) return true;
+    }
+    return RecognizeWindowsBitmap(bitmap, text, error, tag == L"auto" ? L"" : languageTag, &regions);
 }

@@ -28,6 +28,11 @@ bool OcrService::RecognizeBitmapForLanguage(HBITMAP bitmap, std::wstring& text,
     text = L"Hello world!";
     return true;
 }
+bool OcrService::RecognizeRegionsForLanguage(HBITMAP bitmap,std::wstring& text,std::wstring& error,
+    const std::wstring& tag,std::vector<TextRegion>& regions) {
+    regions.clear(); if (!RecognizeBitmapForLanguage(bitmap,text,error,tag)) return false;
+    regions.push_back({{0,0,80,40},text,1}); return true;
+}
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (!GetEnvironmentVariableW(L"DESKTODO_DATA_ROOT", nullptr, 0)) {
@@ -106,8 +111,8 @@ int main() {
             if (++partials == 2) { transportError = L"offline"; return false; }
             return true;
         };
-        Check(!TranslateText(L"First line\nSecond line", settings, result, error, cancelled, partial) &&
-            result.translated.empty() && result.original == L"First line\nSecond line", "network failure keeps original but discards partial translation");
+        Check(!TranslateText((std::wstring(3600,L'x') + L"\nSecond line"), settings, result, error, cancelled, partial) &&
+            result.translated.empty() && result.original == (std::wstring(3600,L'x') + L"\nSecond line"), "network failure keeps original but discards partial translation");
         auto memory = settings;
         memory.provider = Provider::MyMemory;
         memory.source = L"en";
@@ -125,6 +130,64 @@ int main() {
         const auto path = std::filesystem::path(GetAppDataPath()) / L"translation-preferences.json";
         { std::ofstream corrupt(path, std::ios::binary | std::ios::trunc); corrupt << "damaged"; }
         Check(LoadSettings().source == L"auto" && LoadSettings().target == L"zh-Hans", "corrupt preferences safely use defaults");
+        int multilineRequests=0;
+        auto multiline=[&](const Request&,std::string& response,std::wstring&,const std::atomic<bool>&) { ++multilineRequests; response=GoogleFixture; return true; };
+        Check(TranslateText(L"First line\nSecond line\nThird line",settings,result,error,cancelled,multiline)&&multilineRequests==1,
+            "OCR newlines are translated in one context-preserving request");
+        Settings deepl; deepl.provider=Provider::DeepL; deepl.deeplKey=L"contract-key:fx";
+        int deeplRequests=0;
+        auto deeplTransport=[&](const Request& request,std::string& response,std::wstring&,const std::atomic<bool>&) {
+            ++deeplRequests;
+            Check(request.host==L"api-free.deepl.com" && request.path==L"/v2/translate" &&
+                request.headers.find(L"DeepL-Auth-Key contract-key:fx")!=std::wstring::npos && !request.body.empty(),"DeepL uses official authenticated POST");
+            Check(request.body.find("contract-key")==std::string::npos,"DeepL secret is never in request body");
+            response=R"({"translations":[{"detected_source_language":"EN","text":"你好"}]})"; return true;
+        };
+        Check(TranslateText(L"Hello",deepl,result,error,cancelled,deeplTransport)&&result.translated==L"你好"&&deeplRequests==1,"DeepL response contract");
+        deepl.deeplKey.clear();
+        Check(!TranslateText(L"Hello",deepl,result,error,cancelled,deeplTransport)&&deeplRequests==1,"missing DeepL key never sends content");
+        deepl.deeplKey=L"contract-key:fx";
+        std::vector<OcrService::TextRegion> blocks{{{0,0,100,20},L"Hello",1},{{300,0,400,20},L"World",1}};
+        int batchRequests=0;
+        auto batch=[&](const Request& request,std::string& response,std::wstring&,const std::atomic<bool>&) {
+            ++batchRequests; Check(request.body.find("context")!=std::string::npos && request.body.find("World")!=std::string::npos,"DeepL batch includes screenshot context");
+            response=R"({"translations":[{"text":"你好","detected_source_language":"EN"},{"text":"世界","detected_source_language":"EN"}]})"; return true;
+        };
+        Check(TranslateRegions(blocks,deepl,result,error,cancelled,batch)&&batchRequests==1&&result.regions.size()==2&&
+            result.regions[1].bounds.left==300&&result.regions[1].translated==L"世界","DeepL batches separate columns without losing geometry or order");
+        std::vector<OcrService::TextRegion> rows{
+            {{3,10,450,30},L"Keep this entire original sentence on its own line.",1},
+            {{4,32,380,52},L"Keep the next sentence at its own position.",1},
+            {{4,64,380,84},L"Keep the next sentence at its own position.",1}};
+        std::atomic<int> calls{0};
+        auto googleRows=[&](const Request& req,std::string& response,std::wstring&,const std::atomic<bool>&) {
+            ++calls;
+            Check(req.path.find(L"%0A")!=req.path.npos,"separate OCR rows travel in one Google request");
+            response=R"([[["第一行。\n","Keep this entire original sentence on its own line.\n"],["第二行。","Keep the next sentence at its own position."]],null,"en"])";
+            return true;
+        };
+        Check(TranslateRegions(rows,settings,result,error,cancelled,googleRows) && calls==1 && result.regions.size()==3 &&
+            EqualRect(&result.regions[0].bounds,&rows[0].bounds) && EqualRect(&result.regions[1].bounds,&rows[1].bounds) &&
+            result.regions[0].translated==L"第一行。" && result.regions[2].translated==L"第二行。",
+            "long lines keep geometry; duplicate text is translated once and mapped to both positions");
+        calls=0;
+        auto ambiguous=[&](const Request& req,std::string& response,std::wstring&,const std::atomic<bool>&) {
+            ++calls;
+            if (req.path.find(L"%0A")!=req.path.npos) response=R"([[["混合译文","different source"]],null,"en"])";
+            else response=req.path.find(L"q=Hello")!=req.path.npos ? R"([[["你好","Hello"]],null,"en"])" : R"([[["世界","World"]],null,"en"])";
+            return true;
+        };
+        Check(TranslateRegions(blocks,settings,result,error,cancelled,ambiguous) && calls==3 &&
+            result.regions[0].translated==L"你好" && result.regions[1].translated==L"世界",
+            "ambiguous source echoes cannot attach a translation to the wrong line");
+        calls=0;
+        auto unavailable=[&](const Request&,std::string&,std::wstring& detail,const std::atomic<bool>&) {
+            ++calls; detail=L"rate limited"; return false;
+        };
+        Check(!TranslateRegions(blocks,settings,result,error,cancelled,unavailable) && calls==1 &&
+            result.translated.empty() && error==L"rate limited","failed network batch is never replayed per line");
+        Check(SaveDeepLKey(L"contract-key:fx",error)&&LoadSettings().deeplKey==L"contract-key:fx","DeepL key encrypted storage roundtrip");
+        DeleteFileW((std::filesystem::path(GetAppDataPath())/L"translation-deepl-key.dat").c_str());
         DeleteFileW(path.c_str());
         DeleteObject(bitmap);
         std::cout << "Translation: " << checks << " offline contract checks passed.\n";

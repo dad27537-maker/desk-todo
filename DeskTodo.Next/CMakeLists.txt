@@ -24,7 +24,7 @@ target_link_libraries(DeskTodo.Next PRIVATE
     d2d1 dwrite shell32 shcore comctl32 comdlg32 gdi32 msimg32 ole32 oleaut32
     runtimeobject windowsapp windowscodecs user32 kernel32 advapi32 delayimp
     d3d11 dxgi d3dcompiler ws2_32 iphlpapi opengl32 dwmapi wtsapi32 avrt
-    winhttp elscore gdiplus uxtheme)
+    winhttp elscore crypt32 gdiplus uxtheme)
 
 add_executable(DeskTodoNativeSmoke
     tests/native-smoke.cpp
@@ -117,18 +117,24 @@ target_link_libraries(DeskTodoOcrSmoke PRIVATE
 
 add_executable(DeskTodoTranslationLiveSmoke
     tests/translation-live-smoke.cpp
+    src/Window/TranslationOverlayWindow.cpp
     src/Services/TranslationService.cpp
+    src/Services/OfflineTranslation.cpp
     src/Services/DesktopPathService.cpp
     src/Services/OcrService.cpp
     src/Services/PaddleOcrService.cpp)
 target_include_directories(DeskTodoTranslationLiveSmoke PRIVATE src)
 target_link_libraries(DeskTodoTranslationLiveSmoke PRIVATE
-    gdi32 user32 kernel32 shell32 ole32 runtimeobject windowsapp windowscodecs winhttp elscore)
+    gdi32 user32 kernel32 shell32 ole32 runtimeobject windowsapp windowscodecs winhttp elscore crypt32 gdiplus dwmapi)
 
 # setup-ocr.ps1 installs pinned offline OCR dependencies. Other builds retain
 # the enhanced Windows OCR fallback.
 set(OCR_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/deps/ocr")
 set(ORT_INCLUDE "${OCR_DEPS}/onnxruntime-win-x64-1.31.0/include")
+set(copy_resources copy_directory)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.26)
+    set(copy_resources copy_directory_if_different)
+endif()
 set(OPENCV_ROOT "${OCR_DEPS}/opencv/build")
 if(EXISTS "${ORT_INCLUDE}/onnxruntime_cxx_api.h" AND
    EXISTS "${OPENCV_ROOT}/x64/vc16/lib/opencv_world4120.lib" AND
@@ -142,7 +148,7 @@ if(EXISTS "${ORT_INCLUDE}/onnxruntime_cxx_api.h" AND
             "${OPENCV_ROOT}/x64/vc16/lib/opencv_world4120.lib" delayimp)
         target_link_options(${OCR_TARGET} PRIVATE "/DELAYLOAD:opencv_world4120.dll")
         add_custom_command(TARGET ${OCR_TARGET} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
+            COMMAND ${CMAKE_COMMAND} -E ${copy_resources}
                 "${OCR_DEPS}/runtime" "$<TARGET_FILE_DIR:${OCR_TARGET}>/ocr")
     endforeach()
     message(STATUS "Offline OCR: PP-OCRv6 medium with ONNX Runtime")
@@ -159,15 +165,17 @@ target_link_libraries(DeskTodoOcrResultSmoke PRIVATE gdi32 user32 kernel32)
 add_executable(DeskTodoTranslationSmoke
     tests/translation-smoke.cpp
     src/Services/TranslationService.cpp
+    src/Services/OfflineTranslation.cpp
     src/Services/DesktopPathService.cpp)
 target_include_directories(DeskTodoTranslationSmoke PRIVATE src)
 target_link_libraries(DeskTodoTranslationSmoke PRIVATE
     gdi32 user32 kernel32 shell32 ole32 runtimeobject windowsapp windowscodecs
-    winhttp elscore)
+    winhttp elscore crypt32)
 
 add_executable(DeskTodoTranslationWindowSmoke
     tests/translation-window-smoke.cpp
-    src/Window/TranslationWindow.cpp)
+    src/Window/TranslationWindow.cpp
+    src/Window/TranslationOverlayWindow.cpp)
 target_include_directories(DeskTodoTranslationWindowSmoke PRIVATE src)
 target_link_libraries(DeskTodoTranslationWindowSmoke PRIVATE
     gdi32 user32 kernel32 shell32 ole32 gdiplus uxtheme dwmapi comctl32)
@@ -178,7 +186,7 @@ add_executable(DeskTodoScreenshotOcrSmoke
     src/Services/DesktopPathService.cpp)
 target_include_directories(DeskTodoScreenshotOcrSmoke PRIVATE src)
 target_link_libraries(DeskTodoScreenshotOcrSmoke PRIVATE
-    gdi32 msimg32 comdlg32 comctl32 shell32 ole32 windowscodecs advapi32 user32 kernel32)
+    gdi32 msimg32 comdlg32 comctl32 shell32 ole32 windowscodecs advapi32 user32 kernel32 dwmapi)
 
 add_executable(DeskTodoLanTransferSmoke
     tests/lan-transfer-smoke.cpp
@@ -204,10 +212,14 @@ add_executable(DeskTodoBlackHoleRenderSmoke tests/black-hole-render-smoke.cpp
 target_include_directories(DeskTodoBlackHoleRenderSmoke PRIVATE src)
 target_link_libraries(DeskTodoBlackHoleRenderSmoke PRIVATE d3d11 dxgi d3dcompiler)
 
+add_executable(DeskTodoOverlaySmoke tests/translation-overlay-smoke.cpp src/Window/TranslationOverlayWindow.cpp)
+target_include_directories(DeskTodoOverlaySmoke PRIVATE src)
+target_link_libraries(DeskTodoOverlaySmoke PRIVATE gdiplus gdi32 user32 ole32 dwmapi)
+
 enable_testing()
 set(DESKTODO_SMOKE_TARGETS DeskTodoNativeSmoke DeskTodoAsyncFileMoveSmoke DeskTodoFenceRendererSmoke
     DeskTodoLogicalFenceSmoke DeskTodoIconCacheSmoke DeskTodoOleFileMoveSmoke DeskTodoOcrSmoke
-    DeskTodoOcrResultSmoke DeskTodoTranslationSmoke DeskTodoTranslationWindowSmoke
+    DeskTodoOcrResultSmoke DeskTodoTranslationSmoke DeskTodoTranslationWindowSmoke DeskTodoOverlaySmoke
     DeskTodoScreenshotOcrSmoke DeskTodoLanTransferSmoke DeskTodoBlackHoleSmoke
     DeskTodoWidgetSmoke DeskTodoBlackHoleRenderSmoke)
 foreach(SMOKE IN LISTS DESKTODO_SMOKE_TARGETS)
@@ -222,4 +234,14 @@ if(NODE_EXECUTABLE)
         "${CMAKE_SOURCE_DIR}/tests/lan-transfer-page-smoke.cjs"
         "${CMAKE_BINARY_DIR}/test-runtime/DeskTodoLanTransferSmoke/lan-transfer-smoke-page.html")
     set_tests_properties(DeskTodoLanPageSmoke PROPERTIES DEPENDS DeskTodoLanTransferSmoke TIMEOUT 30)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/translation/runtime/python.exe")
+    foreach(TRANSLATION_TARGET DeskTodo.Next DeskTodoTranslationLiveSmoke)
+        add_custom_command(TARGET ${TRANSLATION_TARGET} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E ${copy_resources} "${CMAKE_CURRENT_SOURCE_DIR}/deps/translation/runtime" "$<TARGET_FILE_DIR:${TRANSLATION_TARGET}>/translation/runtime"
+            COMMAND ${CMAKE_COMMAND} -E ${copy_resources} "${CMAKE_CURRENT_SOURCE_DIR}/deps/translation/models" "$<TARGET_FILE_DIR:${TRANSLATION_TARGET}>/translation/models"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/Services/offline_translation_worker.py" "$<TARGET_FILE_DIR:${TRANSLATION_TARGET}>/translation/offline_worker.py"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/deps/translation/sources.json" "$<TARGET_FILE_DIR:${TRANSLATION_TARGET}>/translation/sources.json")
+    endforeach()
 endif()

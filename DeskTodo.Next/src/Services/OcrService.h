@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <string>
+#include "OcrTypes.h"
 
 namespace OcrService {
 
@@ -13,6 +14,8 @@ bool RecognizeBitmap(HBITMAP bitmap, std::wstring& text, std::wstring& error,
 bool RecognizeBitmapForLanguage(HBITMAP bitmap, std::wstring& text,
                                std::wstring& error, const std::wstring& languageTag);
 bool RecognizeLatexBitmap(HBITMAP bitmap, std::wstring& text, std::wstring& error);
+bool RecognizeRegionsForLanguage(HBITMAP bitmap, std::wstring& text, std::wstring& error,
+    const std::wstring& languageTag, std::vector<TextRegion>& regions);
 std::wstring ConvertTextToLatex(const std::wstring& text);
 
 }
