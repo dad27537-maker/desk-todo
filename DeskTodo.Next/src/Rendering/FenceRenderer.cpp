@@ -60,20 +60,29 @@ bool FenceRenderer::EnsureFactories() {
     hr = s_dwriteFactory->CreateTextFormat(
         L"Microsoft YaHei UI", nullptr,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 17.0f, L"zh-CN", &s_itemTextFormat);
+        DWRITE_FONT_STRETCH_NORMAL, 14.0f, L"zh-CN", &s_itemTextFormat);
     if (FAILED(hr)) return false;
     s_itemTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     s_itemTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    s_itemTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER);
+    s_itemTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    s_itemTextFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 17.0f, 13.5f);
 
     hr = s_dwriteFactory->CreateTextFormat(
         L"Microsoft YaHei UI", nullptr,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 23.0f, L"zh-CN", &s_listTextFormat);
+        DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"zh-CN", &s_listTextFormat);
     if (FAILED(hr)) return false;
     s_listTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     s_listTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     s_listTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    for (auto* format : {s_titleFormat, s_itemTextFormat, s_listTextFormat}) {
+        IDWriteInlineObject* ellipsis = nullptr;
+        if (SUCCEEDED(s_dwriteFactory->CreateEllipsisTrimmingSign(format, &ellipsis))) {
+            DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            format->SetTrimming(&trim, ellipsis);
+            ellipsis->Release();
+        }
+    }
 
     hr = s_dwriteFactory->CreateTextFormat(
         L"Microsoft YaHei UI", nullptr,
@@ -622,7 +631,7 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
     float fw = (float)(fence.rect.right - fence.rect.left);
     float fh = (float)(fence.rect.bottom - fence.rect.top);
 
-    const float cornerRadius = 10.0f;
+    const float cornerRadius = 15.0f;
     D2D1_ROUNDED_RECT outerRect = D2D1::RoundedRect(
         D2D1_RECT_F{ fx, fy, fx + fw, fy + fh }, cornerRadius, cornerRadius);
 
@@ -646,27 +655,19 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
     renderTarget->DrawRoundedRectangle(&outerRect, edgeBrush, edgeWidth);
 
     float titleH = (float)FENCE_TITLE_BAR_HEIGHT;
-    float titleA = (std::min)(fence.opacity + 0.14f, 0.92f);
+    // Keep the title on the same translucent surface as the file grid.
+    float titleA = isMoving ? 0.18f : (isHovered || isActive) ? 0.11f : 0.045f;
 
     ID2D1SolidColorBrush* titleBrush = nullptr;
-    if (isMoving) {
-        renderTarget->CreateSolidColorBrush(
-            D2D1::ColorF((std::min)(r + 0.10f, 1.0f), (std::min)(g + 0.12f, 1.0f),
-                          (std::min)(b + 0.14f, 1.0f), titleA), &titleBrush);
-    } else if (isActive || isHovered) {
-        renderTarget->CreateSolidColorBrush(
-            D2D1::ColorF((std::min)(r + 0.07f, 1.0f), (std::min)(g + 0.08f, 1.0f),
-                          (std::min)(b + 0.10f, 1.0f), titleA), &titleBrush);
-    } else {
-        renderTarget->CreateSolidColorBrush(
-            D2D1::ColorF((std::max)(r - 0.06f, 0.0f), (std::max)(g - 0.06f, 0.0f),
-                          (std::max)(b - 0.06f, 0.0f), titleA), &titleBrush);
+    renderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, titleA), &titleBrush);
+    if (titleBrush) {
+        // Clip off the lower corners unless the header is the whole card.
+        renderTarget->PushAxisAlignedClip(D2D1::RectF(fx, fy, fx + fw, fy + titleH),
+                                         D2D1_ANTIALIAS_MODE_ALIASED);
+        renderTarget->FillRoundedRectangle(&outerRect, titleBrush);
+        renderTarget->PopAxisAlignedClip();
+        SafeRelease(titleBrush);
     }
-
-    D2D1_ROUNDED_RECT topRound = D2D1::RoundedRect(
-        D2D1_RECT_F{ fx, fy, fx + fw, fy + titleH }, cornerRadius, cornerRadius);
-    if (titleBrush) renderTarget->FillRoundedRectangle(&topRound, titleBrush);
-    SafeRelease(titleBrush);
 
     const RECT handle = FenceDragHandleBounds(fence);
     if ((isHovered || isMoving) && !IsRectEmpty(&handle)) {
@@ -676,8 +677,8 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
         renderTarget->FillRoundedRectangle(grip, isMoving ? movingBorderBrush : hoverBorderBrush);
     }
 
-    if (titleTextBrush) {
-        ID2D1SolidColorBrush* lineBrush = (isMoving || isActive) ? activeBorderBrush : borderBrush;
+    if (titleTextBrush && !fence.collapsed && (isHovered || isMoving || isActive)) {
+        ID2D1SolidColorBrush* lineBrush = borderBrush;
         renderTarget->DrawLine(
             D2D1::Point2F(fx + 2, fy + titleH),
             D2D1::Point2F(fx + fw - 3, fy + titleH),
@@ -690,7 +691,14 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
         D2D1_RECT_F titleTextRect = compactTitle
             ? D2D1_RECT_F{ fx + 34, fy, fx + fw - 70, fy + titleH }
             : D2D1_RECT_F{ fx + 72, fy, fx + fw - 112, fy + titleH };
-        renderTarget->DrawText(fence.title.c_str(), (UINT32)fence.title.size(),
+        std::wstring label = fence.title;
+        if (fence.isMappedFolder && label == fence.folderPath) {
+            const auto end = label.find_last_not_of(L"/\\");
+            const auto slash = label.find_last_of(L"/\\", end);
+            if (slash != std::wstring::npos && end != std::wstring::npos && slash < end)
+                label = label.substr(slash + 1, end - slash);
+        }
+        renderTarget->DrawText(label.c_str(), (UINT32)label.size(),
                                s_titleFormat, &titleTextRect, titleTextBrush,
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
@@ -849,7 +857,7 @@ void FenceRenderer::DrawItem(const DesktopItem& item, ID2D1Bitmap* iconBitmap, P
         float tw = (float)(item.textRect.right - item.textRect.left);
         float th = (float)(item.textRect.bottom - item.textRect.top);
 
-        D2D1_RECT_F textRect = { tx, ty, tx + tw, ty + th };
+        D2D1_RECT_F textRect = { tx + 3, ty, tx + tw - 3, ty + th };
         const bool listItem = (item.iconRect.right - item.iconRect.left) <=
                               GridLayoutService::LIST_ICON_SIZE;
         IDWriteTextFormat* textFormat = listItem ? s_listTextFormat : s_itemTextFormat;

@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <array>
+#include <algorithm>
 
 enum class CaptureAction {
     None,
@@ -17,12 +18,22 @@ enum class CaptureAction {
     Text,
     Rectangle,
     Clear,
-    Translate
+    Translate,
+    Undo,
+    Redo
+};
+
+inline constexpr std::array<CaptureAction, 15> ToolbarActions{
+    CaptureAction::Rectangle, CaptureAction::Arrow, CaptureAction::Pen, CaptureAction::Text,
+    CaptureAction::Move, CaptureAction::Undo, CaptureAction::Redo, CaptureAction::Clear,
+    CaptureAction::Ocr, CaptureAction::LatexOcr, CaptureAction::Translate,
+    CaptureAction::Pin, CaptureAction::Save, CaptureAction::Cancel, CaptureAction::Copy
 };
 
 struct CaptureToolbarLayout {
     RECT bounds{};
-    std::array<RECT, 13> buttons{};
+    bool above = false;
+    std::array<RECT, ToolbarActions.size()> buttons{};
 };
 
 struct CapturePropertyLayout {
@@ -35,15 +46,17 @@ struct CapturePropertyLayout {
 namespace CaptureToolbar {
 
 inline CaptureToolbarLayout Build(const RECT& selection, const RECT& screen,
-                                  int width = 728, int height = 48, int gap = 10) {
+                                  int width = 660, int height = 44, int gap = 8) {
     CaptureToolbarLayout layout;
-    LONG left = selection.left;
+    width = (std::min<LONG>)(width, (std::max)(1L, screen.right - screen.left - 2 * gap));
+    LONG left = selection.right - width;
     LONG top = selection.bottom + gap;
     if (top + height > screen.bottom) top = selection.top - gap - height;
-    if (top < screen.top) top = screen.top + gap;
+    if (top < screen.top) top = (std::max)(screen.top, screen.bottom - height - gap);
     if (left + width > screen.right) left = screen.right - width - gap;
     if (left < screen.left) left = screen.left + gap;
     layout.bounds = { left, top, left + width, top + height };
+    layout.above = layout.bounds.bottom <= selection.top;
     const LONG buttonWidth = width / static_cast<LONG>(layout.buttons.size());
     for (size_t index = 0; index < layout.buttons.size(); ++index) {
         layout.buttons[index] = {
@@ -58,15 +71,8 @@ inline CaptureToolbarLayout Build(const RECT& selection, const RECT& screen,
 }
 
 inline CaptureAction HitTest(const CaptureToolbarLayout& layout, POINT point) {
-    constexpr CaptureAction actions[] = {
-        CaptureAction::Cancel, CaptureAction::Pin, CaptureAction::Save,
-        CaptureAction::Copy, CaptureAction::Ocr, CaptureAction::LatexOcr,
-        CaptureAction::Move,
-        CaptureAction::Pen, CaptureAction::Arrow, CaptureAction::Text,
-        CaptureAction::Rectangle, CaptureAction::Clear, CaptureAction::Translate
-    };
     for (size_t index = 0; index < layout.buttons.size(); ++index) {
-        if (PtInRect(&layout.buttons[index], point)) return actions[index];
+        if (PtInRect(&layout.buttons[index], point)) return ToolbarActions[index];
     }
     return CaptureAction::None;
 }
@@ -77,9 +83,11 @@ inline CapturePropertyLayout BuildProperty(const CaptureToolbarLayout& toolbar,
                                            int height = 46,
                                            int gap = 8) {
     CapturePropertyLayout layout;
-    const int width = showFont ? 570 : 470;
+    const int width = showFont ? 570 : 440;
     LONG left = toolbar.bounds.left;
     LONG top = toolbar.bounds.bottom + gap;
+    if (toolbar.above && toolbar.bounds.top >= screen.top + height + gap)
+        top = toolbar.bounds.top - gap - height;
     if (top + height > screen.bottom) top = toolbar.bounds.top - gap - height;
     if (top < screen.top) top = screen.top + gap;
     if (left + width > screen.right) left = screen.right - width - gap;

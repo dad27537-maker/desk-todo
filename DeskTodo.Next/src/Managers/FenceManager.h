@@ -60,6 +60,8 @@ public:
     bool RemoveFence(const std::wstring& fenceId);
     bool BackupLayout(const std::wstring& backupPath);
     bool RestoreLayout(const std::wstring& backupPath);
+    bool HasRestoredLayout() const { return layoutRestored; }
+    void AcknowledgeRestoredLayout() { layoutRestored = false; }
     bool SetItemDesktopOrigin(const std::wstring& fenceId,
                               const std::wstring& itemName, POINT position);
     bool GetItemDesktopOrigin(const std::wstring& fenceId,
@@ -162,6 +164,7 @@ private:
     // shutdown cleanup from overwriting a corrupt or temporarily inaccessible
     // layout with an empty/default one.
     bool configWritesEnabled = false;
+    bool layoutRestored = false;
 
     void GenerateDefaultFences();
     Fence* AppendFenceAt(POINT point, const std::wstring& title,

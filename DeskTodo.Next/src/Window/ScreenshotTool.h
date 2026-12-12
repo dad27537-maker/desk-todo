@@ -7,6 +7,7 @@
 #include <atomic>
 #include <memory>
 #include <thread>
+#include <variant>
 
 #include "Models/CaptureToolbar.h"
 
@@ -50,9 +51,20 @@ private:
     struct RectangleMark { POINT start{}; POINT end{}; COLORREF color{}; int width = 3; };
     HINSTANCE instance_ = nullptr;
     HWND captureWindow_ = nullptr;
-    HWND pinWindow_ = nullptr;
+    struct Pin {
+        ScreenshotTool* owner = nullptr;
+        HWND window = nullptr;
+        HBITMAP bitmap = nullptr;
+        bool dragging = false;
+        bool hovered = false;
+        POINT start{};
+        RECT bounds{};
+        SIZE size{};
+        double scale = 1.0;
+        ~Pin() { if (bitmap) DeleteObject(bitmap); }
+    };
+    std::vector<std::unique_ptr<Pin>> pins_;
     HBITMAP screenBitmap_ = nullptr;
-    HBITMAP pinnedBitmap_ = nullptr;
     HDC captureBufferDc_ = nullptr;
     HBITMAP captureBufferBitmap_ = nullptr;
     HGDIOBJ captureBufferOld_ = nullptr;
@@ -66,20 +78,18 @@ private:
     bool directTranslation_=false;
     HWND hiddenEditor_=nullptr;
     bool selectionReady_ = false;
-    bool pinDragging_ = false;
-    POINT pinDragStart_{};
-    RECT pinDragRect_{};
-    SIZE pinnedSourceSize_{};
-    double pinScale_ = 1.0;
     std::wstring lastSavedPath_;
     bool lastSaveSucceeded_ = false;
     bool saving_ = false;
     std::wstring lastSaveDirectory_;
     CaptureAction activeTool_ = CaptureAction::Move;
-    std::vector<Stroke> strokes_;
-    std::vector<ArrowMark> arrows_;
-    std::vector<TextMark> texts_;
-    std::vector<RectangleMark> rectangles_;
+    using Mark = std::variant<Stroke, ArrowMark, RectangleMark, TextMark>;
+    std::vector<Mark> marks_;
+    std::vector<Mark> redo_;
+    bool editingText_ = false;
+    ULONG_PTR graphicsToken_ = 0;
+    void CommitText();
+    RECT ToolbarScreen() const;
     bool annotating_ = false;
     bool movingSelection_ = false;
     unsigned resizingEdges_ = 0;
@@ -111,22 +121,22 @@ private:
     void PaintCaptureHint(HDC dc);
     void PaintMagnifier(HDC dc);
     void PaintAnnotations(HDC dc, POINT origin = {});
-    void PaintPin(HDC dc);
+    void PaintPin(Pin& pin, HDC dc);
     HBITMAP CreateSelectionBitmap();
     void ExecuteCaptureAction(CaptureAction action);
     bool HandlePropertyClick(POINT screenPoint);
     bool IsStyleToolActive() const;
     void UpdateCaptureCursor(POINT screenPoint);
-    bool CopyToClipboard(HBITMAP bitmap);
+    bool CopyToClipboard(HBITMAP bitmap, HWND owner = nullptr);
     bool SavePng(HBITMAP bitmap, const std::wstring& path);
     bool SaveBitmapAs(HBITMAP bitmap, HWND owner);
-    bool SavePinnedAs();
+    bool SavePinnedAs(Pin& pin);
     std::wstring CreateSavePath() const;
     void ShowPinnedBitmap(HBITMAP bitmap, const RECT& sourceRegion);
-    void ResizePin(double scale);
+    void ResizePin(Pin& pin, double scale);
 
     static LRESULT CALLBACK CaptureWindowProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK PinWindowProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT OnCaptureMessage(UINT, WPARAM, LPARAM);
-    LRESULT OnPinMessage(UINT, WPARAM, LPARAM);
+    LRESULT OnPinMessage(Pin& pin, UINT, WPARAM, LPARAM);
 };

@@ -36,9 +36,13 @@ public:
                                       PositionBatchWriter batchWriter = nullptr)
         : positionReader_(reader), positionWriter_(writer), positionBatchWriter_(batchWriter) {}
     bool Load();
+    bool Compact(const MonitorService::DisplayTopologySnapshot& topology,
+                 const std::vector<std::wstring>& excluded, const std::vector<RECT>& fences);
+    static bool PlanColumnSlots(RECT work, POINT spacing, const std::vector<POINT>& occupied,
+        const std::vector<RECT>& fences, std::vector<std::pair<std::wstring, POINT>>& items);
     bool CaptureStable(
         const MonitorService::DisplayTopologySnapshot& topology,
-        const std::vector<std::wstring>& excludedPaths = {});
+        const std::vector<std::wstring>& excludedPaths = {}, bool explicitLayout = false);
     int RestoreOnline(
         const MonitorService::DisplayTopologySnapshot& topology,
         const std::vector<std::wstring>& excludedPaths = {}) const;

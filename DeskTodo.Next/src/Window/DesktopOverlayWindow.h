@@ -313,7 +313,7 @@ private:
     // 设置窗口
     void ShowSettingsDialog();
     bool directTranslationCapture = false;
-    void StartScreenshotCaptureSoon(bool directTranslation=false);
+    void StartScreenshotCaptureSoon(bool directTranslation=false, bool fromTray=false);
     bool RegisterScreenshotHotkey();
     void UnregisterScreenshotHotkey();
     bool ReloadScreenshotHotkey();

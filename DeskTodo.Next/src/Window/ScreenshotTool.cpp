@@ -18,6 +18,9 @@
 #include <wincodec.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <type_traits>
 
 namespace {
 
@@ -90,19 +93,16 @@ constexpr wchar_t ScreenshotHotkeyRegistryPath[] = L"Software\\DeskTodo\\Screens
 constexpr wchar_t ScreenshotHotkeyKeyValue[] = L"virtualKey";
 constexpr wchar_t ScreenshotHotkeyFlagsValue[] = L"flags";
 
-constexpr CaptureAction ToolbarActions[] = {
-    CaptureAction::Cancel, CaptureAction::Pin, CaptureAction::Save,
-    CaptureAction::Copy, CaptureAction::Ocr, CaptureAction::LatexOcr,
-    CaptureAction::Move, CaptureAction::Pen, CaptureAction::Arrow,
-    CaptureAction::Text, CaptureAction::Rectangle, CaptureAction::Clear, CaptureAction::Translate
-};
+
 
 const wchar_t* CaptureActionHint(CaptureAction action) {
     switch (action) {
     case CaptureAction::Cancel: return L"取消";
     case CaptureAction::Pin: return L"贴图";
     case CaptureAction::Save: return L"保存";
-    case CaptureAction::Copy: return L"复制";
+    case CaptureAction::Copy: return L"完成并复制";
+    case CaptureAction::Undo: return L"撤销  Ctrl+Z";
+    case CaptureAction::Redo: return L"重做  Ctrl+Y";
     case CaptureAction::Ocr: return L"文字识别";
     case CaptureAction::LatexOcr: return L"LaTeX 识别";
     case CaptureAction::Translate: return L"翻译 · T 贴译";
@@ -147,9 +147,20 @@ void DrawCaptureIcon(HDC dc, RECT area, CaptureAction action, COLORREF color) {
         Rectangle(dc, left + 6, centerY + 2, right - 6, bottom - 2);
         break;
     case CaptureAction::Copy:
-        Rectangle(dc, left + 1, top + 5, right - 5, bottom - 1);
-        Rectangle(dc, left + 5, top + 1, right - 1, bottom - 5);
+        line(left, centerY, centerX - 3, bottom - 3);
+        line(centerX - 3, bottom - 3, right, top + 3);
         break;
+    case CaptureAction::Undo:
+    case CaptureAction::Redo: {
+        const int side = action == CaptureAction::Undo ? -1 : 1;
+        const int end = centerX + side * 9;
+        POINT points[] = {{centerX-side*5,bottom-2},{centerX-side*14,top+4},
+                          {centerX-side*2,top+6},{end,top+6}};
+        PolyBezier(dc, points, 4);
+        line(end,top+6,end-side*6,top);
+        line(end,top+6,end-side*6,top+12);
+        break;
+    }
     case CaptureAction::Ocr:
         line(left, top + 6, left, top); line(left, top, left + 6, top);
         line(right - 6, top, right, top); line(right, top, right, top + 6);
@@ -291,14 +302,21 @@ UINT ScreenshotHotkeyModifiers(const ScreenshotHotkeyConfig& config) {
     return modifiers;
 }
 
-ScreenshotTool::ScreenshotTool(HINSTANCE instance) : instance_(instance) {}
-ScreenshotTool::~ScreenshotTool() { Destroy(); }
+ScreenshotTool::ScreenshotTool(HINSTANCE instance) : instance_(instance) {
+    Gdiplus::GdiplusStartupInput input;
+    Gdiplus::GdiplusStartup(&graphicsToken_, &input, nullptr);
+}
+ScreenshotTool::~ScreenshotTool() {
+    Destroy();
+    if (graphicsToken_) Gdiplus::GdiplusShutdown(graphicsToken_);
+}
 
 bool ScreenshotTool::RegisterClasses() {
     static bool registered = false;
     if (registered) return true;
     WNDCLASSEXW capture{ sizeof(capture) };
     capture.lpfnWndProc = CaptureWindowProc;
+    capture.style = CS_DBLCLKS;
     capture.hInstance = instance_;
     capture.hCursor = LoadCursorW(nullptr, IDC_CROSS);
     capture.hbrBackground = nullptr;
@@ -389,10 +407,9 @@ bool ScreenshotTool::StartCapture(bool directTranslation) {
     annotating_ = false;
     resizingEdges_ = CaptureRegion::None;
     activeTool_ = CaptureAction::Move;
-    strokes_.clear();
-    arrows_.clear();
-    texts_.clear();
-    rectangles_.clear();
+    marks_.clear();
+    redo_.clear();
+    editingText_ = false;
     pendingText_.clear();
     clickedHintAction_ = CaptureAction::None;
     hoveredHintAction_ = CaptureAction::None;
@@ -442,8 +459,8 @@ void ScreenshotTool::Destroy() {
     CancelCapture();
     if (ocrThread_.joinable()) ocrThread_.join();
     ocrWork_.reset();
-    if (pinWindow_) { DestroyWindow(pinWindow_); pinWindow_ = nullptr; }
-    if (pinnedBitmap_) { DeleteObject(pinnedBitmap_); pinnedBitmap_ = nullptr; }
+    for (auto& pin : pins_) if (pin->window) DestroyWindow(pin->window);
+    pins_.clear();
 }
 
 void ScreenshotTool::CancelCapture() {
@@ -625,8 +642,16 @@ void ScreenshotTool::PaintMagnifier(HDC dc) {
     DeleteObject(border);
 }
 
+RECT ScreenshotTool::ToolbarScreen() const {
+    MONITORINFO info{sizeof(info)};
+    RECT screen{};
+    if (GetMonitorInfoW(MonitorFromRect(&selection_, MONITOR_DEFAULTTONEAREST), &info) &&
+        IntersectRect(&screen, &info.rcMonitor, &virtualScreen_)) return screen;
+    return virtualScreen_;
+}
+
 void ScreenshotTool::PaintCaptureToolbar(HDC dc) {
-    const CaptureToolbarLayout layout = CaptureToolbar::Build(selection_, virtualScreen_);
+    const CaptureToolbarLayout layout = CaptureToolbar::Build(selection_, ToolbarScreen());
     RECT bar = ToClientRect(layout.bounds, virtualScreen_);
     HBRUSH background = CreateSolidBrush(RGB(250, 251, 252));
     HPEN border = CreatePen(PS_SOLID, 1, RGB(203, 210, 220));
@@ -642,9 +667,10 @@ void ScreenshotTool::PaintCaptureToolbar(HDC dc) {
     for (size_t index = 0; index < layout.buttons.size(); ++index) {
         RECT button = ToClientRect(layout.buttons[index], virtualScreen_);
         const bool selectedAction = ToolbarActions[index] == activeTool_;
-        if (selectedAction) {
+        const bool hovered = ToolbarActions[index] == hoveredHintAction_;
+        if (selectedAction || hovered) {
             RECT highlight{ button.left + 4, button.top + 5, button.right - 4, button.bottom - 5 };
-            HBRUSH selected = CreateSolidBrush(RGB(214, 243, 235));
+            HBRUSH selected = CreateSolidBrush(selectedAction ? RGB(221, 238, 255) : RGB(235, 239, 245));
             HGDIOBJ previousBrush = SelectObject(dc, selected);
             HPEN noBorder = CreatePen(PS_NULL, 0, RGB(214, 243, 235));
             HGDIOBJ previousPen = SelectObject(dc, noBorder);
@@ -652,7 +678,7 @@ void ScreenshotTool::PaintCaptureToolbar(HDC dc) {
             SelectObject(dc, previousPen); SelectObject(dc, previousBrush);
             DeleteObject(noBorder); DeleteObject(selected);
         }
-        if (index > 0) {
+        if (index == 5 || index == 8 || index == 11 || index == 13) {
             HPEN separator = CreatePen(PS_SOLID, 1, RGB(218, 221, 226));
             HGDIOBJ previous = SelectObject(dc, separator);
             MoveToEx(dc, button.left, button.top + 9, nullptr);
@@ -660,8 +686,12 @@ void ScreenshotTool::PaintCaptureToolbar(HDC dc) {
             SelectObject(dc, previous);
             DeleteObject(separator);
         }
-        DrawCaptureIcon(dc, button, ToolbarActions[index],
-                        selectedAction ? RGB(12, 116, 94) : RGB(55, 65, 81));
+        const auto action = ToolbarActions[index];
+        const bool disabled = (action == CaptureAction::Undo && marks_.empty() && !editingText_) ||
+            (action == CaptureAction::Redo && redo_.empty());
+        DrawCaptureIcon(dc, button, action, disabled ? RGB(184,191,202) :
+            action == CaptureAction::Cancel ? RGB(220,70,73) :
+            (selectedAction || action == CaptureAction::Copy) ? RGB(0,116,239) : RGB(45,56,72));
     }
     if (IsStyleToolActive()) PaintCaptureProperties(dc);
     PaintCaptureHint(dc);
@@ -672,7 +702,7 @@ void ScreenshotTool::PaintCaptureHint(HDC dc) {
     const CaptureAction hintAction = recognizing ? CaptureAction::Ocr :
         (hoveredHintAction_ != CaptureAction::None ? hoveredHintAction_ : clickedHintAction_);
     if (hintAction == CaptureAction::None) return;
-    const auto toolbar = CaptureToolbar::Build(selection_, virtualScreen_);
+    const auto toolbar = CaptureToolbar::Build(selection_, ToolbarScreen());
     size_t index = 0;
     for (; index < std::size(ToolbarActions); ++index) {
         if (ToolbarActions[index] == hintAction) break;
@@ -720,8 +750,8 @@ bool ScreenshotTool::IsStyleToolActive() const {
 
 void ScreenshotTool::PaintCaptureProperties(HDC dc) {
     const bool textMode = activeTool_ == CaptureAction::Text;
-    const auto toolbar = CaptureToolbar::Build(selection_, virtualScreen_);
-    const auto layout = CaptureToolbar::BuildProperty(toolbar, virtualScreen_, textMode);
+    const auto toolbar = CaptureToolbar::Build(selection_, ToolbarScreen());
+    const auto layout = CaptureToolbar::BuildProperty(toolbar, ToolbarScreen(), textMode);
     RECT panel = ToClientRect(layout.bounds, virtualScreen_);
 
     RECT shadow = panel;
@@ -766,8 +796,18 @@ void ScreenshotTool::PaintCaptureProperties(HDC dc) {
         RECT button = ToClientRect(layout.widthButtons[index], virtualScreen_);
         const int value = textMode ? AnnotationTextSizes[index] : AnnotationWidths[index];
         const bool selected = value == activeWidth;
-        FillArea(dc, button, selected ? RGB(214, 243, 235) : RGB(246, 247, 249));
-        SetTextColor(dc, selected ? RGB(12, 116, 94) : RGB(55, 65, 81));
+        FillArea(dc, button, selected ? RGB(221,238,255) : RGB(246,247,249));
+        SetTextColor(dc, selected ? RGB(0,116,239) : RGB(55,65,81));
+        if (!textMode) {
+            auto dot = CreateSolidBrush(GetTextColor(dc));
+            auto before = SelectObject(dc, dot);
+            auto outline = SelectObject(dc, GetStockObject(NULL_PEN));
+            const LONG x = (button.left + button.right)/2, y = (button.top + button.bottom)/2;
+            const int r = value/2 + 1;
+            Ellipse(dc, x-r, y-r, x+r+1, y+r+1);
+            SelectObject(dc, outline); SelectObject(dc, before); DeleteObject(dot);
+            continue;
+        }
         const std::wstring valueText = std::to_wstring(value);
         DrawTextW(dc, valueText.c_str(), -1, &button,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -782,7 +822,7 @@ void ScreenshotTool::PaintCaptureProperties(HDC dc) {
         HBRUSH colorBrush = CreateSolidBrush(AnnotationColors[index]);
         const bool selected = AnnotationColors[index] == activeColor;
         HPEN colorBorder = CreatePen(PS_SOLID, selected ? 3 : 1,
-            selected ? RGB(14, 165, 133) : RGB(190, 196, 205));
+            selected ? RGB(0, 116, 239) : RGB(190, 196, 205));
         oldBrush = SelectObject(dc, colorBrush);
         oldPen = SelectObject(dc, colorBorder);
         Ellipse(dc, swatch.left, swatch.top, swatch.right, swatch.bottom);
@@ -797,8 +837,8 @@ void ScreenshotTool::PaintCaptureProperties(HDC dc) {
 bool ScreenshotTool::HandlePropertyClick(POINT screenPoint) {
     if (!IsStyleToolActive()) return false;
     const bool textMode = activeTool_ == CaptureAction::Text;
-    const auto toolbar = CaptureToolbar::Build(selection_, virtualScreen_);
-    const auto layout = CaptureToolbar::BuildProperty(toolbar, virtualScreen_, textMode);
+    const auto toolbar = CaptureToolbar::Build(selection_, ToolbarScreen());
+    const auto layout = CaptureToolbar::BuildProperty(toolbar, ToolbarScreen(), textMode);
     if (!PtInRect(&layout.bounds, screenPoint)) return false;
 
     if (textMode && PtInRect(&layout.fontButton, screenPoint)) {
@@ -845,72 +885,80 @@ bool CopyText(HWND owner, const std::wstring& text) {
     return ok;
 }
 
-void ScreenshotTool::PaintAnnotations(HDC dc, POINT origin) {
-    auto local = [&](POINT p) { return POINT{ p.x - origin.x, p.y - origin.y }; };
-    for (const auto& stroke : strokes_) {
-        if (stroke.points.size() < 2) continue;
-        HPEN pen = CreatePen(PS_SOLID, stroke.width, stroke.color);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        POINT first = local(stroke.points.front());
-        MoveToEx(dc, first.x, first.y, nullptr);
-        for (size_t i = 1; i < stroke.points.size(); ++i) {
-            POINT p = local(stroke.points[i]); LineTo(dc, p.x, p.y);
-        }
-        SelectObject(dc, oldPen); DeleteObject(pen);
-    }
-    for (const auto& arrow : arrows_) {
-        POINT a = local(arrow.start), b = local(arrow.end);
-        HPEN pen = CreatePen(PS_SOLID, arrow.width, arrow.color);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        MoveToEx(dc, a.x, a.y, nullptr); LineTo(dc, b.x, b.y);
-        const double angle = std::atan2(static_cast<double>(b.y - a.y),
-                                        static_cast<double>(b.x - a.x));
-        constexpr double spread = 0.55;
-        const double length = 15.0 + arrow.width * 2.0;
-        POINT p1{ b.x - static_cast<LONG>(std::cos(angle - spread) * length),
-                  b.y - static_cast<LONG>(std::sin(angle - spread) * length) };
-        POINT p2{ b.x - static_cast<LONG>(std::cos(angle + spread) * length),
-                  b.y - static_cast<LONG>(std::sin(angle + spread) * length) };
-        MoveToEx(dc, b.x, b.y, nullptr); LineTo(dc, p1.x, p1.y);
-        MoveToEx(dc, b.x, b.y, nullptr); LineTo(dc, p2.x, p2.y);
-        SelectObject(dc, oldPen); DeleteObject(pen);
-    }
-    for (const auto& mark : rectangles_) {
-        POINT a = local(mark.start), b = local(mark.end);
-        RECT rectangle{
-            (std::min)(a.x, b.x), (std::min)(a.y, b.y),
-            (std::max)(a.x, b.x), (std::max)(a.y, b.y)
-        };
-        HPEN pen = CreatePen(PS_SOLID, mark.width, mark.color);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-        Rectangle(dc, rectangle.left, rectangle.top, rectangle.right, rectangle.bottom);
-        SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
-    }
-    for (const auto& mark : texts_) {
-        POINT p = local(mark.position);
-        HFONT font = CreateFontW(-mark.size, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE,
-            FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH, mark.fontName.c_str());
-        HGDIOBJ oldFont = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, mark.color);
-        RECT area{ p.x, p.y, p.x + 600, p.y + mark.size * 2 };
-        DrawTextW(dc, mark.text.c_str(), -1, &area, DT_LEFT | DT_TOP | DT_SINGLELINE);
-        SelectObject(dc, oldFont); DeleteObject(font);
-    }
+void ScreenshotTool::CommitText() {
+    if (!editingText_) return;
     if (!pendingText_.empty()) {
-        POINT p = local(pendingTextPosition_);
-        HFONT font = CreateFontW(-textSize_, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE,
-            FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH,
-            AnnotationFonts[textFontIndex_ % std::size(AnnotationFonts)]);
-        HGDIOBJ oldFont = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, textColor_);
-        RECT area{ p.x, p.y, p.x + 600, p.y + textSize_ * 2 };
-        std::wstring preview = pendingText_ + L"|";
-        DrawTextW(dc, preview.c_str(), -1, &area, DT_LEFT | DT_TOP | DT_SINGLELINE);
-        SelectObject(dc, oldFont); DeleteObject(font);
+        marks_.emplace_back(TextMark{pendingTextPosition_, pendingText_,
+            AnnotationFonts[textFontIndex_ % std::size(AnnotationFonts)], textColor_, textSize_});
+        redo_.clear();
     }
+    pendingText_.clear();
+    editingText_ = false;
+}
+
+void ScreenshotTool::PaintAnnotations(HDC dc, POINT origin) {
+    const int state = SaveDC(dc);
+    IntersectClipRect(dc, selection_.left - origin.x, selection_.top - origin.y,
+                      selection_.right - origin.x, selection_.bottom - origin.y);
+    auto text = [&](const TextMark& mark) {
+        HFONT font = CreateFontW(-mark.size, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH, mark.fontName.c_str());
+        auto old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, mark.color);
+        RECT bounds{mark.position.x - origin.x, mark.position.y - origin.y,
+                    selection_.right - origin.x, selection_.bottom - origin.y};
+        DrawTextW(dc, mark.text.c_str(), -1, &bounds, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+        DeleteObject(font);
+    };
+    auto paintShape = [&](const auto& shape) {
+        using namespace Gdiplus;
+        Graphics g(dc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.TranslateTransform(static_cast<float>(-origin.x), static_cast<float>(-origin.y));
+        const Color color(GetRValue(shape.color), GetGValue(shape.color), GetBValue(shape.color));
+        const float width = static_cast<float>(shape.width);
+        Pen pen(color, width);
+        pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+        pen.SetLineJoin(LineJoinRound);
+        SolidBrush fill(color);
+        using T = std::decay_t<decltype(shape)>;
+        if constexpr (std::is_same_v<T, Stroke>) {
+            std::vector<Point> points;
+            points.reserve(shape.points.size());
+            for (auto p : shape.points) points.emplace_back(p.x, p.y);
+            if (points.size() > 1) g.DrawLines(&pen, points.data(), static_cast<int>(points.size()));
+            else if (!points.empty()) g.FillEllipse(&fill, points[0].X - width/2, points[0].Y - width/2, width, width);
+        } else {
+            const float x = static_cast<float>(shape.start.x), y = static_cast<float>(shape.start.y);
+            const float dx = shape.end.x - x, dy = shape.end.y - y;
+            if constexpr (std::is_same_v<T, RectangleMark>) {
+                pen.SetLineJoin(LineJoinMiter);
+                g.DrawRectangle(&pen, (std::min)(x, x + dx), (std::min)(y, y + dy),
+                                std::abs(dx), std::abs(dy));
+            } else {
+                const float length = std::hypot(dx, dy);
+                if (length < 1) return;
+                const float head = (std::min)(length * 0.5f, 9.f + width * 3.f);
+                auto point = [&](float along, float across) {
+                    return PointF(x + (dx*along - dy*across)/length, y + (dy*along + dx*across)/length);
+                };
+                PointF polygon[]{point(0,0), point(length-head*0.75f, width*0.65f),
+                    point(length-head, head*0.43f), point(length,0),
+                    point(length-head, -head*0.43f), point(length-head*0.75f,-width*0.65f)};
+                g.FillPolygon(&fill, polygon, 6);
+            }
+        }
+    };
+    for (const auto& mark : marks_) std::visit([&](const auto& value) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(value)>, TextMark>) text(value);
+        else paintShape(value);
+    }, mark);
+    if (editingText_) text({pendingTextPosition_, pendingText_ + L"|",
+        AnnotationFonts[textFontIndex_ % std::size(AnnotationFonts)], textColor_, textSize_});
+    RestoreDC(dc, state);
 }
 
 std::wstring ScreenshotTool::CreateSavePath() const {
@@ -982,10 +1030,10 @@ bool ScreenshotTool::SavePng(HBITMAP bitmap, const std::wstring& path) {
     return SUCCEEDED(result);
 }
 
-bool ScreenshotTool::CopyToClipboard(HBITMAP bitmap) {
+bool ScreenshotTool::CopyToClipboard(HBITMAP bitmap, HWND owner) {
     HBITMAP copy = static_cast<HBITMAP>(CopyImage(bitmap, IMAGE_BITMAP, 0, 0,
                                                   LR_CREATEDIBSECTION));
-    HWND owner = captureWindow_ ? captureWindow_ : pinWindow_;
+    if (!owner) owner = captureWindow_;
     if (!copy || !OpenClipboard(owner)) {
         if (copy) DeleteObject(copy);
         return false;
@@ -1042,10 +1090,10 @@ bool ScreenshotTool::CopyToClipboard(HBITMAP bitmap) {
     return bitmapSet;
 }
 
-bool ScreenshotTool::SavePinnedAs() {
-    if (!pinnedBitmap_) return false;
-    if (!SaveBitmapAs(pinnedBitmap_, pinWindow_)) return false;
-    SetWindowTextW(pinWindow_, lastSavedPath_.c_str());
+bool ScreenshotTool::SavePinnedAs(Pin& pin) {
+    if (!pin.bitmap) return false;
+    if (!SaveBitmapAs(pin.bitmap, pin.window)) return false;
+    SetWindowTextW(pin.window, lastSavedPath_.c_str());
     return true;
 }
 
@@ -1081,6 +1129,7 @@ bool ScreenshotTool::SaveBitmapAs(HBITMAP bitmap, HWND owner) {
 }
 
 HBITMAP ScreenshotTool::CreateSelectionBitmap() {
+    CommitText();
     if (!CaptureRegion::IsValid(selection_) || !screenBitmap_) return nullptr;
     const RECT region = ToClientRect(selection_, virtualScreen_);
     const int width = region.right - region.left;
@@ -1114,21 +1163,24 @@ void ScreenshotTool::ExecuteCaptureAction(CaptureAction action) {
     if (action == CaptureAction::None) return;
     if (action == CaptureAction::Cancel) { CancelCapture(); return; }
     if (ocrWork_) return;
-    if (action == CaptureAction::Move || action == CaptureAction::Arrow ||
+    if ((annotating_ || movingSelection_ || resizingEdges_) && GetCapture() == captureWindow_)
+        ReleaseCapture(); // WM_CAPTURECHANGED commits the latest pointer position.
+    if (annotating_ || movingSelection_ || resizingEdges_) return;
+    CommitText();
+    if (action == CaptureAction::Move || action == CaptureAction::Arrow || action == CaptureAction::Pen ||
         action == CaptureAction::Text || action == CaptureAction::Rectangle) {
-        activeTool_ = action;
-        pendingText_.clear();
+        activeTool_ = activeTool_ == action ? CaptureAction::Move : action;
         InvalidateRect(captureWindow_, nullptr, FALSE);
         return;
     }
-    if (action == CaptureAction::Pen) {
-        activeTool_ = CaptureAction::Pen;
-        InvalidateRect(captureWindow_, nullptr, FALSE);
-        return;
-    }
-    if (action == CaptureAction::Clear) {
-        strokes_.clear(); arrows_.clear(); texts_.clear(); rectangles_.clear();
-        pendingText_.clear();
+    if (action == CaptureAction::Undo || action == CaptureAction::Redo || action == CaptureAction::Clear) {
+        auto& from = action == CaptureAction::Redo ? redo_ : marks_;
+        auto& to = action == CaptureAction::Redo ? marks_ : redo_;
+        while (!from.empty()) {
+            to.push_back(std::move(from.back()));
+            from.pop_back();
+            if (action != CaptureAction::Clear) break;
+        }
         InvalidateRect(captureWindow_, nullptr, FALSE);
         return;
     }
@@ -1263,43 +1315,46 @@ void ScreenshotTool::CompleteCapture() {
     CancelCapture();
     ShowPinnedBitmap(cropped, sourceRegion);
     if (!lastSaveSucceeded_) {
-        MessageBoxW(pinWindow_, L"自动保存失败，截图仍保留在贴图中。\n右键贴图可选择“另存为”。",
+        MessageBoxW(pins_.empty() ? nullptr : pins_.back()->window, L"自动保存失败，截图仍保留在贴图中。\n右键贴图可选择“另存为”。",
                     L"DeskTodo 截图", MB_OK | MB_ICONWARNING);
     }
 }
 
 void ScreenshotTool::ShowPinnedBitmap(HBITMAP bitmap, const RECT& sourceRegion) {
-    if (pinWindow_) DestroyWindow(pinWindow_);
-    if (pinnedBitmap_) DeleteObject(pinnedBitmap_);
-    pinnedBitmap_ = bitmap;
+    pins_.erase(std::remove_if(pins_.begin(), pins_.end(),
+        [](const auto& p) { return !p->window; }), pins_.end());
+    auto& pin = *pins_.emplace_back(std::make_unique<Pin>());
+    pin.owner = this;
+    pin.bitmap = bitmap;
     BITMAP details{};
     GetObjectW(bitmap, sizeof(details), &details);
-    pinnedSourceSize_ = { details.bmWidth, details.bmHeight };
+    pin.size = { details.bmWidth, details.bmHeight };
     const SIZE preview = CaptureRegion::FitPreview(
         { 0, 0, details.bmWidth, details.bmHeight });
-    pinScale_ = static_cast<double>(preview.cx) / details.bmWidth;
+    pin.scale = static_cast<double>(preview.cx) / details.bmWidth;
     const wchar_t* title = lastSaveSucceeded_
         ? lastSavedPath_.c_str() : L"截图贴图（未保存，右键另存为）";
-    pinWindow_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+    pin.window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         PinClass, title, WS_POPUP,
         sourceRegion.left, sourceRegion.top, preview.cx, preview.cy,
-        nullptr, nullptr, instance_, this);
-    if (pinWindow_) {
-        ShowWindow(pinWindow_, SW_SHOW);
-        SetForegroundWindow(pinWindow_);
+        nullptr, nullptr, instance_, &pin);
+    if (pin.window) {
+        ShowWindow(pin.window, SW_SHOW);
+        SetForegroundWindow(pin.window);
     }
 }
 
-void ScreenshotTool::PaintPin(HDC dc) {
+void ScreenshotTool::PaintPin(Pin& pin, HDC dc) {
     RECT client{};
-    GetClientRect(pinWindow_, &client);
+    GetClientRect(pin.window, &client);
     HDC source = CreateCompatibleDC(dc);
-    HGDIOBJ old = SelectObject(source, pinnedBitmap_);
+    HGDIOBJ old = SelectObject(source, pin.bitmap);
     SetStretchBltMode(dc, HALFTONE);
     StretchBlt(dc, 0, 0, client.right, client.bottom, source,
-               0, 0, pinnedSourceSize_.cx, pinnedSourceSize_.cy, SRCCOPY);
+               0, 0, pin.size.cx, pin.size.cy, SRCCOPY);
     SelectObject(source, old);
     DeleteDC(source);
+    if (!pin.hovered) return;
     RECT close{ client.right - 26, 6, client.right - 6, 26 };
     FillArea(dc, close, RGB(30, 33, 41));
     SetBkMode(dc, TRANSPARENT);
@@ -1307,17 +1362,17 @@ void ScreenshotTool::PaintPin(HDC dc) {
     DrawTextW(dc, L"×", -1, &close, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
-void ScreenshotTool::ResizePin(double scale) {
-    if (!pinWindow_ || !pinnedBitmap_ || pinnedSourceSize_.cx <= 0 ||
-        pinnedSourceSize_.cy <= 0) {
+void ScreenshotTool::ResizePin(Pin& pin, double scale) {
+    if (!pin.window || !pin.bitmap || pin.size.cx <= 0 ||
+        pin.size.cy <= 0) {
         return;
     }
-    pinScale_ = (std::clamp)(scale, 0.2, 3.0);
-    const int width = (std::max)(80, static_cast<int>(pinnedSourceSize_.cx * pinScale_));
-    const int height = (std::max)(60, static_cast<int>(pinnedSourceSize_.cy * pinScale_));
-    SetWindowPos(pinWindow_, HWND_TOPMOST, 0, 0, width, height,
+    pin.scale = (std::clamp)(scale, 0.2, 3.0);
+    const int width = (std::max)(1, static_cast<int>(pin.size.cx * pin.scale));
+    const int height = (std::max)(1, static_cast<int>(pin.size.cy * pin.scale));
+    SetWindowPos(pin.window, HWND_TOPMOST, 0, 0, width, height,
                  SWP_NOMOVE | SWP_NOACTIVATE);
-    InvalidateRect(pinWindow_, nullptr, FALSE);
+    InvalidateRect(pin.window, nullptr, FALSE);
 }
 
 LRESULT CALLBACK ScreenshotTool::CaptureWindowProc(HWND window, UINT message,
@@ -1335,8 +1390,8 @@ void ScreenshotTool::UpdateCaptureCursor(POINT screenPoint) {
     LPCWSTR cursor = IDC_CROSS;
     if (ocrWork_ || saving_) cursor = IDC_APPSTARTING;
     else if (selectionReady_ && !selecting_) {
-        const auto toolbar = CaptureToolbar::Build(selection_, virtualScreen_);
-        const auto properties = CaptureToolbar::BuildProperty(toolbar, virtualScreen_, activeTool_ == CaptureAction::Text);
+        const auto toolbar = CaptureToolbar::Build(selection_, ToolbarScreen());
+        const auto properties = CaptureToolbar::BuildProperty(toolbar, ToolbarScreen(), activeTool_ == CaptureAction::Text);
         const bool overControls = PtInRect(&toolbar.bounds, screenPoint) ||
             (IsStyleToolActive() && PtInRect(&properties.bounds, screenPoint));
         const unsigned edges = resizingEdges_ ? resizingEdges_ :
@@ -1350,16 +1405,17 @@ void ScreenshotTool::UpdateCaptureCursor(POINT screenPoint) {
         else if (edges & (CaptureRegion::Top | CaptureRegion::Bottom)) cursor = IDC_SIZENS;
         else if (movingSelection_ || (!overControls && activeTool_ == CaptureAction::Move &&
                                      PtInRect(&selection_, screenPoint))) cursor = IDC_SIZEALL;
-        else if (overControls) cursor = IDC_ARROW;
+        else if (overControls) cursor = IDC_HAND;
+        else if (activeTool_ == CaptureAction::Text && PtInRect(&selection_, screenPoint)) cursor = IDC_IBEAM;
     }
     SetCursor(LoadCursorW(nullptr, cursor));
 }
 
 LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
-    if (saving_ && (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+    if (saving_ && (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP ||
         message == WM_MOUSEMOVE || message == WM_RBUTTONUP || message == WM_KEYDOWN ||
         message == WM_CHAR || message == WM_CLOSE)) return 0;
-    if (ocrWork_ && ((message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+    if (ocrWork_ && ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP ||
                      message == WM_MOUSEMOVE || message == WM_CHAR) ||
                     (message == WM_KEYDOWN && wp != VK_ESCAPE))) return 0;
     switch (message) {
@@ -1377,6 +1433,16 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
         EndPaint(captureWindow_, &paint);
         return 0;
     }
+    case WM_LBUTTONDBLCLK: {
+        POINT point{GET_X_LPARAM(lp) + virtualScreen_.left, GET_Y_LPARAM(lp) + virtualScreen_.top};
+        const auto bar = CaptureToolbar::Build(selection_, ToolbarScreen());
+        if (selectionReady_ && activeTool_ == CaptureAction::Move && PtInRect(&selection_, point) &&
+            !PtInRect(&bar.bounds, point)) {
+            ExecuteCaptureAction(CaptureAction::Copy);
+            return 0;
+        }
+        return OnCaptureMessage(WM_LBUTTONDOWN, wp, lp);
+    }
     case WM_LBUTTONDOWN: {
         POINT screenPoint{ GET_X_LPARAM(lp) + virtualScreen_.left,
                            GET_Y_LPARAM(lp) + virtualScreen_.top };
@@ -1391,7 +1457,7 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
         if (selectionReady_) {
             if (HandlePropertyClick(screenPoint)) return 0;
             const CaptureAction action = CaptureToolbar::HitTest(
-                CaptureToolbar::Build(selection_, virtualScreen_), screenPoint);
+                CaptureToolbar::Build(selection_, ToolbarScreen()), screenPoint);
             {
                 std::wstringstream stream;
                 stream << L"CaptureToolbarHit: action=" << static_cast<int>(action);
@@ -1405,6 +1471,7 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
                 ExecuteCaptureAction(action);
                 return 0;
             }
+            CommitText();
             resizingEdges_ = CaptureRegion::HitTestResize(selection_, screenPoint);
             if (resizingEdges_ != CaptureRegion::None) {
                 actionStart_ = screenPoint;
@@ -1423,26 +1490,33 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 if (activeTool_ == CaptureAction::Pen) {
-                    strokes_.push_back({ { screenPoint }, penColor_, penWidth_ });
+                    redo_.clear();
+                    marks_.emplace_back(Stroke{{screenPoint}, penColor_, penWidth_});
                     annotating_ = true; SetCapture(captureWindow_); return 0;
                 }
                 if (activeTool_ == CaptureAction::Arrow) {
-                    arrows_.push_back({ screenPoint, screenPoint, arrowColor_, arrowWidth_ });
+                    redo_.clear();
+                    marks_.emplace_back(ArrowMark{screenPoint, screenPoint, arrowColor_, arrowWidth_});
                     annotating_ = true; SetCapture(captureWindow_); return 0;
                 }
                 if (activeTool_ == CaptureAction::Rectangle) {
-                    rectangles_.push_back({ screenPoint, screenPoint,
+                    redo_.clear();
+                    marks_.emplace_back(RectangleMark{ screenPoint, screenPoint,
                                             rectangleColor_, rectangleWidth_ });
                     annotating_ = true; SetCapture(captureWindow_); return 0;
                 }
                 if (activeTool_ == CaptureAction::Text) {
                     pendingTextPosition_ = screenPoint;
                     pendingText_.clear();
+                    editingText_ = true;
+                    InvalidateRect(captureWindow_, nullptr, FALSE);
                     SetFocus(captureWindow_);
                     return 0;
                 }
             }
         }
+        marks_.clear();
+        redo_.clear();
         selecting_ = true;
         selectionReady_ = false;
         selectionStart_ = CaptureRegion::ClampPoint(screenPoint, virtualScreen_);
@@ -1460,7 +1534,7 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
         CaptureAction hoverAction = CaptureAction::None;
         if (selectionReady_ && !selecting_ && !movingSelection_ && !annotating_ && !resizingEdges_) {
             hoverAction = CaptureToolbar::HitTest(
-                CaptureToolbar::Build(selection_, virtualScreen_), hoverPoint);
+                CaptureToolbar::Build(selection_, ToolbarScreen()), hoverPoint);
         }
         if (hoverAction != hoveredHintAction_) hoveredHintAction_ = hoverAction;
         UpdateCaptureCursor(hoverPoint);
@@ -1490,12 +1564,26 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
                            GET_Y_LPARAM(lp) + virtualScreen_.top };
             current.x = (std::clamp)(current.x, selection_.left, selection_.right - 1);
             current.y = (std::clamp)(current.y, selection_.top, selection_.bottom - 1);
-            if (activeTool_ == CaptureAction::Pen && !strokes_.empty())
-                strokes_.back().points.push_back(current);
-            else if (activeTool_ == CaptureAction::Arrow && !arrows_.empty())
-                arrows_.back().end = current;
-            else if (activeTool_ == CaptureAction::Rectangle && !rectangles_.empty())
-                rectangles_.back().end = current;
+            const bool constrain = GetKeyState(VK_SHIFT) & 0x8000;
+            LONG dx = current.x - actionStart_.x, dy = current.y - actionStart_.y;
+            if (auto* stroke = std::get_if<Stroke>(&marks_.back())) {
+                if (constrain) {
+                    stroke->points.resize(1);
+                    if (std::abs(dx) >= std::abs(dy)) current.y = actionStart_.y; else current.x = actionStart_.x;
+                }
+                if (stroke->points.back().x != current.x || stroke->points.back().y != current.y) stroke->points.push_back(current);
+            } else if (auto* arrow = std::get_if<ArrowMark>(&marks_.back())) {
+                if (constrain) {
+                    if (std::abs(dx) >= std::abs(dy)) current.y = actionStart_.y; else current.x = actionStart_.x;
+                }
+                arrow->end = current;
+            } else if (auto* rect = std::get_if<RectangleMark>(&marks_.back())) {
+                if (constrain) {
+                    LONG side = (std::min)(std::abs(dx), std::abs(dy));
+                    current = {actionStart_.x + (dx < 0 ? -side : side), actionStart_.y + (dy < 0 ? -side : side)};
+                }
+                rect->end = current;
+            }
             InvalidateRect(captureWindow_, nullptr, FALSE);
             return 0;
         }
@@ -1524,16 +1612,15 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
             if (movingSelection_) {
                 const LONG dx = selection_.left - moveStartSelection_.left;
                 const LONG dy = selection_.top - moveStartSelection_.top;
-                for (auto& stroke : strokes_) for (auto& p : stroke.points) { p.x += dx; p.y += dy; }
-                for (auto& arrow : arrows_) {
-                    arrow.start.x += dx; arrow.start.y += dy;
-                    arrow.end.x += dx; arrow.end.y += dy;
+                auto shift = [&](POINT& p) { p.x += dx; p.y += dy; };
+                for (auto* history : {&marks_, &redo_}) for (auto& mark : *history) {
+                    std::visit([&](auto& value) {
+                        using T = std::decay_t<decltype(value)>;
+                        if constexpr (std::is_same_v<T, Stroke>) for (auto& p : value.points) shift(p);
+                        else if constexpr (std::is_same_v<T, TextMark>) shift(value.position);
+                        else { shift(value.start); shift(value.end); }
+                    }, mark);
                 }
-                for (auto& rectangle : rectangles_) {
-                    rectangle.start.x += dx; rectangle.start.y += dy;
-                    rectangle.end.x += dx; rectangle.end.y += dy;
-                }
-                for (auto& text : texts_) { text.position.x += dx; text.position.y += dy; }
             }
             movingSelection_ = false;
             annotating_ = false;
@@ -1564,10 +1651,32 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) { CancelCapture(); return 0; }
+        if (wp == VK_RETURN && selectionReady_ && !editingText_) {
+            ExecuteCaptureAction(CaptureAction::Copy);
+            return 0;
+        }
         if (wp=='T' && selectionReady_ && activeTool_!=CaptureAction::Text && !IsControlPressed()) {
             directTranslation_=true; ExecuteCaptureAction(CaptureAction::Translate); return 0;
         }
         if (selectionReady_ && IsControlPressed()) {
+            if (wp == 'Z' || wp == 'Y') {
+                ExecuteCaptureAction(wp == 'Y' || (GetKeyState(VK_SHIFT) & 0x8000)
+                    ? CaptureAction::Redo : CaptureAction::Undo);
+                return 0;
+            }
+            if (wp == 'V' && editingText_) {
+                if (OpenClipboard(captureWindow_)) {
+                    if (HANDLE handle = GetClipboardData(CF_UNICODETEXT)) {
+                        if (auto* value = static_cast<const wchar_t*>(GlobalLock(handle))) {
+                            pendingText_.append(value, wcsnlen_s(value, GlobalSize(handle) / sizeof(wchar_t)));
+                            GlobalUnlock(handle);
+                        }
+                    }
+                    CloseClipboard();
+                    InvalidateRect(captureWindow_, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (wp == 'C') { ExecuteCaptureAction(CaptureAction::Copy); return 0; }
             if (wp == 'V') { ExecuteCaptureAction(CaptureAction::Pin); return 0; }
             if (wp == 'S') { ExecuteCaptureAction(CaptureAction::Save); return 0; }
@@ -1584,15 +1693,13 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_CHAR:
-        if (activeTool_ == CaptureAction::Text && selectionReady_) {
+        if (editingText_ && selectionReady_) {
             if (wp == VK_RETURN) {
-                if (!pendingText_.empty()) {
-                    texts_.push_back({ pendingTextPosition_, pendingText_,
-                        AnnotationFonts[textFontIndex_ % std::size(AnnotationFonts)],
-                        textColor_, textSize_ });
-                    pendingText_.clear();
-                }
+                if (GetKeyState(VK_SHIFT) & 0x8000) pendingText_ += L"\n";
+                else CommitText();
             } else if (wp == VK_BACK) {
+                if (pendingText_.size() > 1 && IS_LOW_SURROGATE(pendingText_.back()) &&
+                    IS_HIGH_SURROGATE(pendingText_[pendingText_.size()-2])) pendingText_.pop_back();
                 if (!pendingText_.empty()) pendingText_.pop_back();
             } else if (wp >= 32) {
                 pendingText_.push_back(static_cast<wchar_t>(wp));
@@ -1626,16 +1733,16 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
 
 LRESULT CALLBACK ScreenshotTool::PinWindowProc(HWND window, UINT message,
                                                 WPARAM wp, LPARAM lp) {
-    auto* self = reinterpret_cast<ScreenshotTool*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    auto* self = reinterpret_cast<Pin*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
-        self = static_cast<ScreenshotTool*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
-        self->pinWindow_ = window;
+        self = static_cast<Pin*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        self->window = window;
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     }
-    return self ? self->OnPinMessage(message, wp, lp) : DefWindowProcW(window, message, wp, lp);
+    return self ? self->owner->OnPinMessage(*self, message, wp, lp) : DefWindowProcW(window, message, wp, lp);
 }
 
-LRESULT ScreenshotTool::OnPinMessage(UINT message, WPARAM wp, LPARAM lp) {
+LRESULT ScreenshotTool::OnPinMessage(Pin& pin, UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_SETCURSOR:
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -1643,73 +1750,91 @@ LRESULT ScreenshotTool::OnPinMessage(UINT message, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(pinWindow_, &paint);
-        PaintPin(dc);
-        EndPaint(pinWindow_, &paint);
+        HDC dc = BeginPaint(pin.window, &paint);
+        PaintPin(pin, dc);
+        EndPaint(pin.window, &paint);
         return 0;
     }
     case WM_LBUTTONDOWN: {
         RECT client{};
-        GetClientRect(pinWindow_, &client);
+        GetClientRect(pin.window, &client);
         POINT point{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        if (point.x >= client.right - 30 && point.y <= 30) {
-            DestroyWindow(pinWindow_);
+        if (pin.hovered && point.x >= client.right - 30 && point.y <= 30) {
+            DestroyWindow(pin.window);
             return 0;
         }
-        pinDragging_ = true;
-        GetPhysicalCursorPos(&pinDragStart_);
-        GetWindowRect(pinWindow_, &pinDragRect_);
-        SetCapture(pinWindow_);
+        pin.dragging = true;
+        GetPhysicalCursorPos(&pin.start);
+        GetWindowRect(pin.window, &pin.bounds);
+        SetCapture(pin.window);
         return 0;
     }
+    case WM_MOUSELEAVE:
+        pin.hovered = false;
+        InvalidateRect(pin.window, nullptr, FALSE);
+        return 0;
+    case WM_CAPTURECHANGED:
+        pin.dragging = false;
+        return 0;
     case WM_MOUSEMOVE:
-        if (pinDragging_) {
+        if (!pin.hovered) {
+            TRACKMOUSEEVENT request{sizeof(request), TME_LEAVE, pin.window, 0};
+            pin.hovered = TrackMouseEvent(&request) != FALSE;
+            InvalidateRect(pin.window, nullptr, FALSE);
+        }
+        if (pin.dragging) {
             POINT cursor{};
             GetPhysicalCursorPos(&cursor);
-            SetWindowPos(pinWindow_, HWND_TOPMOST,
-                pinDragRect_.left + cursor.x - pinDragStart_.x,
-                pinDragRect_.top + cursor.y - pinDragStart_.y,
+            SetWindowPos(pin.window, HWND_TOPMOST,
+                pin.bounds.left + cursor.x - pin.start.x,
+                pin.bounds.top + cursor.y - pin.start.y,
                 0, 0, SWP_NOSIZE);
         }
         return 0;
     case WM_LBUTTONUP:
-        pinDragging_ = false;
-        if (GetCapture() == pinWindow_) ReleaseCapture();
+        pin.dragging = false;
+        if (GetCapture() == pin.window) ReleaseCapture();
         return 0;
     case WM_LBUTTONDBLCLK:
     case WM_CLOSE:
-        DestroyWindow(pinWindow_);
+        DestroyWindow(pin.window);
         return 0;
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) { DestroyWindow(pinWindow_); return 0; }
+        if (wp == VK_ESCAPE) { DestroyWindow(pin.window); return 0; }
         if (IsControlPressed()) {
-            if (wp == 'C') { CopyToClipboard(pinnedBitmap_); return 0; }
-            if (wp == 'S') { SavePinnedAs(); return 0; }
+            if (wp == 'C') { CopyToClipboard(pin.bitmap, pin.window); return 0; }
+            if (wp == 'S') { SavePinnedAs(pin); return 0; }
         }
         break;
     case WM_RBUTTONUP: {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, 1, L"另存为...");
         AppendMenuW(menu, MF_STRING, 2, L"复制到剪贴板");
+        AppendMenuW(menu, MF_STRING, 4, L"恢复原始大小");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, 3, L"关闭贴图");
         POINT point{};
         GetPhysicalCursorPos(&point);
         const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                             point.x, point.y, 0, pinWindow_, nullptr);
+                                             point.x, point.y, 0, pin.window, nullptr);
         DestroyMenu(menu);
-        if (command == 1) SavePinnedAs();
-        else if (command == 2) CopyToClipboard(pinnedBitmap_);
-        else if (command == 3) DestroyWindow(pinWindow_);
+        if (!pin.window) return 0;
+        if (command == 4) ResizePin(pin, 1.0);
+        else if (command == 1) SavePinnedAs(pin);
+        else if (command == 2) CopyToClipboard(pin.bitmap, pin.window);
+        else if (command == 3) DestroyWindow(pin.window);
         return 0;
     }
     case WM_MOUSEWHEEL:
-        ResizePin(pinScale_ * (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.1 : 0.9));
+        ResizePin(pin, pin.scale * (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.1 : 0.9));
         return 0;
-    case WM_DESTROY:
-        pinWindow_ = nullptr;
-        if (pinnedBitmap_) { DeleteObject(pinnedBitmap_); pinnedBitmap_ = nullptr; }
-        return 0;
+    case WM_NCDESTROY: {
+        HWND window = pin.window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        pin.window = nullptr;
+        if (pin.bitmap) { DeleteObject(pin.bitmap); pin.bitmap = nullptr; }
+        return DefWindowProcW(window, message, wp, lp);
     }
-    return DefWindowProcW(pinWindow_, message, wp, lp);
+    }
+    return DefWindowProcW(pin.window, message, wp, lp);
 }

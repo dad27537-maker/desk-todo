@@ -217,8 +217,14 @@ int main(int argc, char** argv) {
             Check(Text(window, 6206).empty(), "cancelled result never appears");
             PostMessageW(window,WM_COMMAND,6223,0);
             HWND keyDialog=nullptr;
-            Check(Wait([&]{keyDialog=TestWindow(L"#32770",L"DeepL 官方 API 设置");return keyDialog!=nullptr;}),"DeepL configuration opens");
-            Check((GetWindowLongPtrW(GetDlgItem(keyDialog,101),GWL_STYLE)&ES_PASSWORD)!=0,"DeepL key input is masked");
+            HWND keyEdit = nullptr;
+            Check(Wait([&]{
+                keyDialog = TestWindow(L"#32770", L"DeepL 官方 API 设置");
+                keyEdit = keyDialog ? GetDlgItem(keyDialog, 101) : nullptr;
+                return keyEdit && IsWindowVisible(keyEdit);
+            }), "DeepL configuration opens with key input");
+            Check((GetWindowLongPtrW(keyEdit,GWL_STYLE)&ES_PASSWORD)!=0 &&
+                  SendMessageW(keyEdit, EM_GETPASSWORDCHAR, 0, 0) != 0, "DeepL key input is masked");
             PostMessageW(keyDialog,WM_COMMAND,IDCANCEL,0);
             Check(Wait([&]{return !IsWindow(keyDialog);}),"DeepL settings cancel without saving");
             SendDlgItemMessageW(window, 6202, CB_SETCURSEL, 2, 0);

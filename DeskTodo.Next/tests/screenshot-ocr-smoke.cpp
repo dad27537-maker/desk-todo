@@ -76,6 +76,61 @@ struct ScreenshotOcrTestAccess {
         SendMessageW(tool.captureWindow_, message, 0,
             MAKELPARAM(x - tool.virtualScreen_.left, y - tool.virtualScreen_.top));
     }
+    static void CheckAnnotations() {
+        ScreenshotTool tool(GetModuleHandleW(nullptr));
+        Prepare(tool, {0,0,1200,800});
+        tool.selection_ = {40,40,740,440};
+        Start(tool, CaptureAction::Text);
+        Mouse(tool, WM_LBUTTONDOWN, 100,100);
+        for (auto ch : std::wstring(L"中文 & text")) SendMessageW(tool.captureWindow_, WM_CHAR, ch, 0);
+        Start(tool, CaptureAction::Pen);
+        Require(tool.marks_.size() == 1 && !tool.editingText_, "switching tools commits text");
+        Mouse(tool, WM_LBUTTONDOWN, 250,200);
+        Mouse(tool, WM_LBUTTONUP, 250,200);
+        Start(tool, CaptureAction::Arrow);
+        Mouse(tool, WM_LBUTTONDOWN, 320,220);
+        Mouse(tool, WM_LBUTTONUP, 510,300);
+        Start(tool, CaptureAction::Rectangle);
+        Mouse(tool, WM_LBUTTONDOWN, 600,400);
+        Mouse(tool, WM_LBUTTONUP, 300,190);
+        Start(tool, CaptureAction::Undo);
+        Require(tool.marks_.size() == 3 && std::holds_alternative<ScreenshotTool::ArrowMark>(tool.marks_.back()),
+                "undo follows chronological order across tools");
+        Start(tool, CaptureAction::Redo);
+        Require(tool.marks_.size() == 4 && tool.redo_.empty(), "redo restores the rectangle");
+        Start(tool, CaptureAction::Text);
+        Mouse(tool, WM_LBUTTONDOWN, 100,320);
+        SendMessageW(tool.captureWindow_, WM_CHAR, L'字', 0);
+        auto bitmap = tool.CreateSelectionBitmap();
+        Require(bitmap && !tool.editingText_ && tool.marks_.size() == 5, "export commits pending text without caret");
+        HDC dc = CreateCompatibleDC(nullptr);
+        auto old = SelectObject(dc, bitmap);
+        Require(GetPixel(dc, 210,160) == tool.penColor_, "a single pen click exports a dot");
+        Require(GetPixel(dc, 260,260) == tool.rectangleColor_, "reverse-drag rectangle has visible border");
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        DeleteObject(bitmap);
+        Start(tool, CaptureAction::Clear);
+        Require(tool.marks_.empty(), "clear removes all annotations");
+        Start(tool, CaptureAction::Undo);
+        Start(tool, CaptureAction::Pen);
+        Mouse(tool, WM_LBUTTONDOWN, 120,130);
+        Mouse(tool, WM_LBUTTONUP, 140,140);
+        Require(tool.redo_.empty(), "a new stroke invalidates redo");
+        auto first = tool.CreateSelectionBitmap();
+        auto second = tool.CreateSelectionBitmap();
+        Cancel(tool);
+        const RECT pinRect{-20000,-20000,-19300,-19600};
+        tool.ShowPinnedBitmap(first, pinRect);
+        tool.ShowPinnedBitmap(second, pinRect);
+        Require(tool.pins_.size() == 2 && IsWindow(tool.pins_[0]->window) &&
+                IsWindow(tool.pins_[1]->window), "pinning again preserves the previous window");
+        auto initial = tool.pins_[0]->scale;
+        SendMessageW(tool.pins_[1]->window, WM_MOUSEWHEEL, MAKEWPARAM(0,WHEEL_DELTA), 0);
+        Require(tool.pins_[1]->scale > initial && tool.pins_[0]->scale == initial, "pin scales independently");
+        SendMessageW(tool.pins_[1]->window, WM_CLOSE, 0, 0);
+        Require(!tool.pins_[1]->bitmap && IsWindow(tool.pins_[0]->window), "closing one pin releases only its bitmap");
+    }
     static void CheckInitialSelection() {
         ScreenshotTool tool(GetModuleHandleW(nullptr));
         Prepare(tool, {-500, -200, 1000, 800});
@@ -125,16 +180,16 @@ struct ScreenshotOcrTestAccess {
 
         tool.selection_ = initial;
         tool.activeTool_ = CaptureAction::Move;
-        tool.texts_.push_back({{150, 150}, L"keep annotation"});
+        tool.marks_.emplace_back(ScreenshotTool::TextMark{{150, 150}, L"keep annotation"});
         Mouse(tool, WM_LBUTTONDOWN, 200, 200);
         Mouse(tool, WM_MOUSEMOVE, 220, 230);
         Mouse(tool, WM_LBUTTONUP, 220, 230);
         Require(tool.selection_.left == 120 && tool.selection_.top == 130 &&
-                tool.texts_.front().position.x == 170 && tool.texts_.front().position.y == 180,
+                std::get<ScreenshotTool::TextMark>(tool.marks_.front()).position.x == 170 && std::get<ScreenshotTool::TextMark>(tool.marks_.front()).position.y == 180,
                 "moving selection still moves annotations");
         Mouse(tool, WM_LBUTTONDOWN, 420, 330);
         Mouse(tool, WM_LBUTTONUP, 450, 360);
-        Require(tool.texts_.front().position.x == 170 && tool.texts_.front().position.y == 180,
+        Require(std::get<ScreenshotTool::TextMark>(tool.marks_.front()).position.x == 170 && std::get<ScreenshotTool::TextMark>(tool.marks_.front()).position.y == 180,
                 "resize keeps annotation coordinates unchanged");
         HBITMAP cropped = tool.CreateSelectionBitmap();
         BITMAP details{};
@@ -142,20 +197,20 @@ struct ScreenshotOcrTestAccess {
                 details.bmWidth == 330 && details.bmHeight == 230, "export uses resized selection dimensions");
         DeleteObject(cropped);
         tool.selection_ = initial;
-        tool.texts_.clear();
-        tool.texts_.push_back({{150, 150}, L"release position"});
+        tool.marks_.clear();
+        tool.marks_.emplace_back(ScreenshotTool::TextMark{{150, 150}, L"release position"});
         Mouse(tool, WM_LBUTTONDOWN, 200, 200);
         Mouse(tool, WM_MOUSEMOVE, 220, 230);
         Mouse(tool, WM_LBUTTONUP, 240, 250);
         Require(tool.selection_.left == 140 && tool.selection_.top == 150 &&
-                tool.texts_.front().position.x == 190 && tool.texts_.front().position.y == 200,
+                std::get<ScreenshotTool::TextMark>(tool.marks_.front()).position.x == 190 && std::get<ScreenshotTool::TextMark>(tool.marks_.front()).position.y == 200,
                 "move release commits the latest pointer position and annotation offset");
     }
     static void CheckSaveDialog(const std::filesystem::path& root) {
         ScreenshotTool tool(GetModuleHandleW(nullptr));
         Prepare(tool, {0, 0, 1000, 800});
         tool.selection_ = {100, 100, 400, 300};
-        tool.texts_.push_back({{150, 150}, L"keep annotation"});
+        tool.marks_.emplace_back(ScreenshotTool::TextMark{{150, 150}, L"keep annotation"});
         const DWORD uiThread = GetCurrentThreadId();
         for (bool save : {false, true}) {
             const auto target = root / L"chosen folder" / L"自选截图.png";
@@ -210,7 +265,7 @@ struct ScreenshotOcrTestAccess {
             driver.join();
             Require(found && releasedCapture, "save action opens a location picker without mouse capture");
             if (!save) {
-                Require(tool.captureWindow_ && tool.selectionReady_ && tool.texts_.size() == 1 && !tool.saving_,
+                Require(tool.captureWindow_ && tool.selectionReady_ && tool.marks_.size() == 1 && !tool.saving_,
                         "cancelling save preserves selection and annotations");
                 Require(!std::filesystem::exists(target), "cancel does not save a file");
                 Require(!tool.resizingEdges_ && !tool.movingSelection_ && !tool.annotating_,
@@ -247,6 +302,7 @@ int main() {
         std::filesystem::create_directories(root);
         SetEnvironmentVariableW(L"DESKTODO_CAPTURE_ROOT", root.c_str());
         ScreenshotOcrTestAccess::CheckInitialSelection();
+        ScreenshotOcrTestAccess::CheckAnnotations();
         ScreenshotOcrTestAccess::CheckResize();
         ScreenshotOcrTestAccess::CheckSaveDialog(root);
         {

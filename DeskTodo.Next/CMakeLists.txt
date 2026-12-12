@@ -191,7 +191,7 @@ add_executable(DeskTodoScreenshotOcrSmoke
     src/Services/DesktopPathService.cpp)
 target_include_directories(DeskTodoScreenshotOcrSmoke PRIVATE src)
 target_link_libraries(DeskTodoScreenshotOcrSmoke PRIVATE
-    gdi32 msimg32 comdlg32 comctl32 shell32 ole32 windowscodecs advapi32 user32 kernel32 dwmapi)
+    gdi32 gdiplus msimg32 comdlg32 comctl32 shell32 ole32 windowscodecs advapi32 user32 kernel32 dwmapi)
 
 add_executable(DeskTodoLanTransferSmoke
     tests/lan-transfer-smoke.cpp

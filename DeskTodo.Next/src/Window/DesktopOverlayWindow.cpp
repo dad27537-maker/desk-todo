@@ -1,4 +1,5 @@
 #include "DesktopOverlayWindow.h"
+#include <dwmapi.h>
 #include "OrganizationDialog.h"
 #include "App/AppCommand.h"
 #include "Managers/FenceManager.h"
@@ -408,7 +409,7 @@ static UINT TrackForegroundPopupMenu(HWND owner, HMENU menu, UINT flags,
     }
 
     const UINT selected = TrackPopupMenuEx(
-        menu, flags | TPM_RETURNCMD, point.x, point.y, menuOwner, nullptr);
+        menu, flags | TPM_RETURNCMD | TPM_NOANIMATION, point.x, point.y, menuOwner, nullptr);
 
     // Required for popup menus: without the benign message, Windows can keep
     // the menu loop attached to the temporary owner after the menu closes.
@@ -417,7 +418,10 @@ static UINT TrackForegroundPopupMenu(HWND owner, HMENU menu, UINT flags,
     if (hasMenuHost) {
         ShowWindow(menuOwner, SW_HIDE);
     }
-    if (previousForeground && previousForeground != menuOwner &&
+    // Re-activating the notification overflow flyout can leave it in the
+    // captured frame even after the highlighted menu row has faded away.
+    const bool trayCapture = selected == 3010 && (flags & TPM_BOTTOMALIGN);
+    if (!trayCapture && previousForeground && previousForeground != menuOwner &&
         IsWindow(previousForeground)) {
         const DWORD menuThread = GetWindowThreadProcessId(menuOwner, nullptr);
         const DWORD restoreThread = GetWindowThreadProcessId(previousForeground, nullptr);
@@ -1252,7 +1256,7 @@ bool DesktopOverlayWindow::RequestExit() {
     return true;
 }
 
-void DesktopOverlayWindow::StartScreenshotCaptureSoon(bool directTranslation) {
+void DesktopOverlayWindow::StartScreenshotCaptureSoon(bool directTranslation, bool fromTray) {
     if (!hwnd || !screenshotTool) return;
     directTranslationCapture=directTranslation;
     // Starting on the next composition frame prevents the destroyed settings
@@ -1260,7 +1264,9 @@ void DesktopOverlayWindow::StartScreenshotCaptureSoon(bool directTranslation) {
     // so the user never sees the previous button's busy cursor while waiting.
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     KillTimer(hwnd, CAPTURE_START_TIMER_ID);
-    SetTimer(hwnd, CAPTURE_START_TIMER_ID, 80, nullptr);
+    // The selected menu row has its own fade, independent of menu opening.
+    // Allow the notification overflow flyout to dismiss before sampling DWM.
+    SetTimer(hwnd, CAPTURE_START_TIMER_ID, fromTray ? 480 : 80, nullptr);
 }
 
 bool DesktopOverlayWindow::RegisterScreenshotHotkey() {
@@ -2083,6 +2089,7 @@ void DesktopOverlayWindow::ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING, 3013, L"\u65b0\u5efa\u6e38\u620f\u5bb9\u5668");
     AppendMenuW(menu, MF_STRING, 3003, L"\u4e00\u952e\u6574\u7406\u684c\u9762");
     AppendMenuW(menu, MF_STRING, 3014, L"预览收纳…");
+    AppendMenuW(menu, MF_STRING, 3016, L"分屏排齐桌面图标…");
     AppendMenuW(menu, MF_STRING | (fenceManager->LastOrganizationCount() ? 0 : MF_GRAYED),
         3015, L"撤销上次收纳");
     AppendMenuW(menu, MF_STRING, 3004, fenceManager->IsAllVisible() ? L"\u9690\u85cf\u6240\u6709\u683c\u5b50" : L"\u663e\u793a\u6240\u6709\u683c\u5b50");
@@ -3410,8 +3417,15 @@ void DesktopOverlayWindow::SyncStableDesktopIconLayout(
         return;
     }
 
-    if (desktopViewReplaced) RestoreDesktopIconsAfterTopology(topology);
     const auto excludedPaths = CollectLogicalMemberPaths();
+    if (fenceManager->HasRestoredLayout()) {
+        if (desktopIconLayoutService->CaptureStable(topology, excludedPaths, true)) {
+            fenceManager->AcknowledgeRestoredLayout();
+            desktopViewReplaced = false;
+        }
+        return;
+    }
+    if (desktopViewReplaced) RestoreDesktopIconsAfterTopology(topology);
     if (desktopIconLayoutService->HasPendingTopologyRecovery()) {
         desktopIconLayoutService->ProcessTopologyRecoveryBatch(6, excludedPaths);
     }
@@ -4228,6 +4242,8 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             RefreshDisplayTopology();
         } else if (wp == CAPTURE_START_TIMER_ID) {
             KillTimer(hwnd, CAPTURE_START_TIMER_ID);
+            GdiFlush();
+            DwmFlush();
             SetCursor(LoadCursorW(nullptr, IDC_CROSS));
             if (screenshotTool) screenshotTool->StartCapture(directTranslationCapture);
         }
@@ -4406,7 +4422,18 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case 3004: ExecuteCommand(AppCommand::ToggleVisibility); break;
         case 3005: ExecuteCommand(AppCommand::ToggleLock); break;
         case 3006: ExecuteCommand(AppCommand::Settings); break;
-        case 3010: ExecuteCommand(AppCommand::Screenshot); break;
+        case 3010: StartScreenshotCaptureSoon(false, true); break;
+        case 3016: {
+            if (MessageBoxW(hwnd, L"将每块屏幕上的桌面文件和快捷方式按列排齐？格子和系统图标保持原位。",
+                    L"分屏排齐", MB_YESNO | MB_DEFBUTTON2) != IDYES) break;
+            std::vector<RECT> occupied;
+            for (const auto& fence : fenceManager->GetAllFencesRef())
+                if (fence.monitorOnline) occupied.push_back(fence.rect);
+            if (!CanOrganize() || !desktopIconLayoutService ||
+                !desktopIconLayoutService->Compact(displayTopologySnapshot, CollectLogicalMemberPaths(), occupied))
+                MessageBoxW(hwnd, L"无法排齐，请检查桌面是否启用自动排列、屏幕是否稳定或空位是否足够。", L"桌面图标", MB_ICONWARNING);
+            break;
+        }
         case 3012: ExecuteCommand(AppCommand::LanTransfer); break;
         case 3008: ExecuteCommand(AppCommand::BackupLayout); break;
         case 3009: ExecuteCommand(AppCommand::RestoreLayout); break;

@@ -1433,6 +1433,7 @@ bool FenceManager::RestoreLayout(const std::wstring& backupPath) {
     DesktopShellService::TryRestoreDesktopPositions(positions);
     DesktopShellService::RefreshDesktop();
     for (const auto& fence : fences) SyncLogicalDesktopPositions(fence.id);
+    layoutRestored = true;
     return true;
 }
 

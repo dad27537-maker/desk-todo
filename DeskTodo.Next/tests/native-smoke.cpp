@@ -19,6 +19,7 @@
 #include "Services/GridLayoutService.h"
 #include "Services/ConfigService.h"
 #include "Services/DesktopIconLayoutService.h"
+#include "Services/DesktopShellService.h"
 #include "Services/DesktopOrganization.h"
 #include "Services/MonitorService.h"
 #include "Services/SnapManager.h"
@@ -942,7 +943,7 @@ int main() {
     }
     Check(folderReturned && shortcutReturned,
           "screen power cycle restores folder and shortcut to their new second-screen locations");
-    DesktopIconLayoutService passive(ReadRecoveryPosition);
+    DesktopIconLayoutService passive(ReadRecoveryPosition, nullptr, QueueRecoveryPositions);
     Check(passive.UpdateFromPositions(dualTopology, {{primaryIcon.wstring(), {100, 100}},
         {secondaryIcon.wstring(), {200, 100}}, {draggedFolder.wstring(), {300, 100}}}),
         "seed layout before an Explorer reshuffle");
@@ -954,11 +955,29 @@ int main() {
         sampled.y == 100, "one mass rearrangement sample does not overwrite stable coordinates");
     Check(passive.CaptureStable(dualTopology) &&
         DesktopIconLayoutService::ResolveOnlinePoint(passive.Anchors().front(), dualTopology, sampled) &&
-        sampled.y == 500, "a confirmed desktop arrangement can still be saved");
+        sampled.y == 100 && passive.HasPendingTopologyRecovery(),
+        "repeated passive shifts trigger recovery instead of replacing saved positions");
+    recoveryBatchPositions.clear();
+    passive.ProcessTopologyRecoveryBatch(6);
+    Check(recoveryBatchPositions.size() == 3 && recoveryBatchPositions[0].second.y == 100,
+          "mass displacement submits the original layout for recovery");
+    Check(passive.CaptureStable(dualTopology, {}, true) && !passive.HasPendingTopologyRecovery() &&
+        DesktopIconLayoutService::ResolveOnlinePoint(passive.Anchors().front(), dualTopology, sampled) &&
+        sampled.y == 500, "an explicit layout restore cancels passive recovery");
+    std::vector<std::pair<std::wstring, POINT>> slots{{L"B", {-670, 211}}, {L"A", {-770, 111}}};
+    Check(DesktopIconLayoutService::PlanColumnSlots({-800,0,0,500}, {100,100},
+        {{-770,11},{-770,111},{-670,211}}, {{-800,211,-700,300}}, slots) &&
+        slots.front().first == L"A" && slots.front().second.y == 111 &&
+        slots.back().second.x == -770 && slots.back().second.y == 311,
+        "column repair retains the real grid offset and skips system icons and fences");
+    Check(!DesktopIconLayoutService::PlanColumnSlots({-800,0,-700,90}, {100,100},
+        {}, {}, slots) && slots.back().second.y == 311, "insufficient space keeps the previous plan intact");
     SetEnvironmentVariableW(L"DESKTODO_DESKTOP_ROOT", nullptr);
     SetEnvironmentVariableW(L"DESKTODO_DATA_ROOT", nullptr);
 
     const RECT filingArea{-1920, -100, 0, 940};
+    auto cell = DesktopShellService::SnapToCell({-94, 297}, {21, 2}, {115, 147});
+    Check(cell.x == -94 && cell.y == 296, "grid snapping respects a nonzero origin and one-pixel DPI rounding");
     Fence occupied;
     occupied.monitorOnline = true;
     occupied.rect = DesktopOrganization::NextBounds(filingArea, {});
@@ -1033,31 +1052,21 @@ int main() {
           "capture toolbar flips above a selection near the screen bottom");
     Check(toolbar.bounds.left >= 0 && toolbar.bounds.right <= 1920,
           "capture toolbar remains inside the physical screen bounds");
-    Check(toolbar.buttons.size() == 13,
-          "capture toolbar contains thirteen actions including screenshot translation");
-    Check(CaptureToolbar::HitTest(toolbar,
-          { toolbar.buttons[0].left + 2, toolbar.buttons[0].top + 2 }) ==
-          CaptureAction::Cancel, "capture toolbar exposes the cancel action");
-    Check(CaptureToolbar::HitTest(toolbar,
-          { toolbar.buttons[4].left + 2, toolbar.buttons[4].top + 2 }) ==
-          CaptureAction::Ocr, "capture toolbar exposes the OCR action");
-    Check(CaptureToolbar::HitTest(toolbar,
-          { toolbar.buttons[5].left + 2, toolbar.buttons[5].top + 2 }) ==
-          CaptureAction::LatexOcr, "capture toolbar exposes the LaTeX OCR action");
-    Check(CaptureToolbar::HitTest(toolbar,
-          { toolbar.buttons[6].left + 2, toolbar.buttons[6].top + 2 }) ==
-          CaptureAction::Move, "capture toolbar exposes the move action");
-    Check(CaptureToolbar::HitTest(toolbar,
-          { toolbar.buttons[10].left + 2, toolbar.buttons[10].top + 2 }) ==
-          CaptureAction::Rectangle, "capture toolbar exposes the rectangle action");
-    Check(CaptureToolbar::HitTest(toolbar,
-          { toolbar.buttons[11].left + 2, toolbar.buttons[11].top + 2 }) ==
-          CaptureAction::Clear, "capture toolbar exposes clear without a recording action");
-    Check(CaptureToolbar::HitTest(toolbar,
-          { toolbar.buttons[12].left + 2, toolbar.buttons[12].top + 2 }) ==
-          CaptureAction::Translate, "capture toolbar exposes screenshot translation");
+    constexpr CaptureAction expectedTools[] = {
+        CaptureAction::Rectangle, CaptureAction::Arrow, CaptureAction::Pen, CaptureAction::Text,
+        CaptureAction::Move, CaptureAction::Undo, CaptureAction::Redo, CaptureAction::Clear,
+        CaptureAction::Ocr, CaptureAction::LatexOcr, CaptureAction::Translate,
+        CaptureAction::Pin, CaptureAction::Save, CaptureAction::Cancel, CaptureAction::Copy
+    };
+    static_assert(std::size(expectedTools) == ToolbarActions.size());
+    for (size_t i = 0; i < std::size(expectedTools); ++i) {
+        const auto& rect = toolbar.buttons[i];
+        Check(CaptureToolbar::HitTest(toolbar, {rect.left + 2, rect.top + 2}) == expectedTools[i],
+              "the displayed capture action and its hit target agree");
+    }
     const CapturePropertyLayout textProperties = CaptureToolbar::BuildProperty(
         toolbar, { 0, 0, 1920, 1080 }, true);
+    Check(textProperties.bounds.bottom < toolbar.bounds.top, "properties flip above an upper toolbar");
     Check(textProperties.bounds.left >= 0 && textProperties.bounds.right <= 1920 &&
           textProperties.bounds.top >= 0 && textProperties.bounds.bottom <= 1080,
           "capture text property panel remains inside the physical screen bounds");
