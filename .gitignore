@@ -40,6 +40,8 @@ Makefile
 Thumbs.db
 
 # Test artifacts
+**/black-hole-widget-smoke-data/
+**/async-file-move-smoke-data/
 *.png
 !DeskTodo.Next/src/assets/desktodo-icon.png
 !DeskTodo.Next/tests/fixtures/ocr-small-chinese.png

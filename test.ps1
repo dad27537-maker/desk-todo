@@ -12,7 +12,7 @@ $cmake = Get-DeskTodoCMake
 $targets = @('DeskTodoNativeSmoke', 'DeskTodoAsyncFileMoveSmoke', 'DeskTodoFenceRendererSmoke',
     'DeskTodoLogicalFenceSmoke', 'DeskTodoIconCacheSmoke', 'DeskTodoOleFileMoveSmoke',
     'DeskTodoOcrSmoke', 'DeskTodoOcrResultSmoke', 'DeskTodoTranslationSmoke',
-    'DeskTodoTranslationWindowSmoke', 'DeskTodoScreenshotOcrSmoke', 'DeskTodoLanTransferSmoke',
+    'DeskTodoTranslationWindowSmoke', 'DeskTodoOverlaySmoke', 'DeskTodoScreenshotOcrSmoke', 'DeskTodoLanTransferSmoke',
     'DeskTodoBlackHoleSmoke', 'DeskTodoWidgetSmoke', 'DeskTodoBlackHoleRenderSmoke')
 if (-not $SkipBuild) {
     & (Join-Path $root 'build.ps1') -Configuration $Configuration -Targets $targets -BuildDirectory $BuildDirectory

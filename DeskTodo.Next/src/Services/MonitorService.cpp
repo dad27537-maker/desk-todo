@@ -302,9 +302,24 @@ void ApplyFenceBounds(RECT& rect) {
     }
 }
 
+bool SpansWorkAreas(const RECT& rect, const DisplayTopologySnapshot& topology) {
+    if (topology.monitors.size() < 2 || IsRectEmpty(&rect)) return false;
+    // Work areas in the extended desktop occupy disjoint physical pixels.
+    long long covered = 0;
+    int panels = 0;
+    for (const auto& monitor : topology.monitors) {
+        RECT part{};
+        if (!IntersectRect(&part, &rect, &monitor.workArea)) continue;
+        covered += static_cast<long long>(part.right - part.left) * (part.bottom - part.top);
+        ++panels;
+    }
+    const long long area = static_cast<long long>(rect.right - rect.left) * (rect.bottom - rect.top);
+    return panels > 1 && covered == area;
+}
+
 void ApplyFenceBounds(
     RECT& rect, const DisplayTopologySnapshot& topology) {
-    RECT workArea = GetPrimaryWorkArea();
+    if (SpansWorkAreas(rect, topology)) return;
     const MonitorSnapshot* nearest = nullptr;
     long long greatestOverlap = 0;
     long long nearestDistance = (std::numeric_limits<long long>::max)();
@@ -340,7 +355,7 @@ void ApplyFenceBounds(
             nearestDistance = distance;
         }
     }
-    if (nearest) workArea = nearest->workArea;
+    const RECT workArea = nearest ? nearest->workArea : GetPrimaryWorkArea();
 
     if (rect.right < workArea.left + MIN_VISIBLE_WIDTH) {
         OffsetRect(&rect, workArea.left + MIN_VISIBLE_WIDTH - rect.right, 0);

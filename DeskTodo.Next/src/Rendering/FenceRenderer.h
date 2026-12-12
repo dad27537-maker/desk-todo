@@ -34,6 +34,7 @@ public:
     void DrawEmptyText(const Fence& fence, POINT windowOrigin);
     void DrawGhostIcon(const GhostIcon& ghost, ID2D1Bitmap* icon, POINT windowOrigin);
     void DrawDropTargetHighlight(const Fence& fence, POINT windowOrigin);
+    void DrawInsertionMarker(const Fence& fence, POINT pointer, POINT windowOrigin);
     // Returns false when Direct2D lost the target (for example during a
     // display mode switch). The caller must discard the partial frame and
     // perform a complete redraw before uploading the bitmap again.

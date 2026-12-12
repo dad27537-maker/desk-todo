@@ -279,7 +279,7 @@ void SetOriginal(HWND window, Context& context, const std::wstring& text, bool e
 void Notice(HWND window) {
     const auto provider = SendDlgItemMessageW(window, ProviderId, CB_GETCURSEL, 0, 0);
     SetDlgItemTextW(window, NoticeId, provider == 1 ? L"仅发送原文至 MyMemory · 免费额度有限" :
-        (provider == 2 ? L"DeepL 官方 API · 仅发送文字" : (provider == 3 ? L"本地模型运行 · 不发送网络请求" : L"仅发送原文至 Google 翻译")));
+        (provider == 2 ? L"DeepL 官方 API · 仅发送文字" : (provider == 3 ? L"本地语言包 · 优先直译，可经英语转译" : L"仅发送原文至 Google 翻译")));
     InvalidateRect(window, nullptr, FALSE);
 }
 void Layout(HWND window, Context& context) {
@@ -532,7 +532,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Google 翻译"));
         SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MyMemory"));
         SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DeepL 官方"));
-        SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"离线中英"));
+        SendMessageW(provider, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"离线多语言"));
         SendMessageW(provider, CB_SETCURSEL, static_cast<int>(context->settings.provider), 0);
         control(NoticeId, L"STATIC", L"", SS_CENTERIMAGE | SS_ENDELLIPSIS);
         Notice(window);
@@ -568,7 +568,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         };
         tip(SwapId, L"交换原文与译文的语言");
         tip(OcrId, L"重新读取截图文字，替换当前原文");
-        tip(ProviderId, L"Google / MyMemory 无需密钥；DeepL 使用官方 API 密钥。离线模式已准备中英双向本地模型，不发送网络请求。");
+        tip(ProviderId, L"离线语言包支持简体中文、英、日、韩、法、德、西语。英语与其余语言直译，其余组合可经英语在本机转译。");
         tip(OverlayId, L"逐行覆盖原文。单击对照原图，右键可复位或复制，Esc 返回。需要核对的行会保留原文。");
         tip(EngineSettingsId, L"配置 DeepL 官方 API 密钥。离线模式需先准备本地模型。");
         tip(CopyBothId, L"复制原文和译文，方便整理与分享");

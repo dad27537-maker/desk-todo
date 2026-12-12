@@ -48,7 +48,8 @@ public:
     bool BeginTopologyRecovery(
         const MonitorService::DisplayTopologySnapshot& topology,
         const std::vector<std::wstring>& excludedPaths = {});
-    size_t ProcessTopologyRecoveryBatch(size_t maximumItems = 6);
+    size_t ProcessTopologyRecoveryBatch(size_t maximumItems = 6,
+        const std::vector<std::wstring>& excludedPaths = {});
     // A confirmed native desktop drag/drop supersedes any queued old position.
     bool RecordUserPlacement(
         const MonitorService::DisplayTopologySnapshot& topology,
@@ -90,4 +91,5 @@ private:
     // Targets that Explorer has not confirmed. After bounded retry rounds,
     // keep only these paths out of capture until verified or the next recovery.
     std::unordered_map<std::wstring, POINT> unrestoredTargets_;
+    std::unordered_map<std::wstring, POINT> pendingLayoutChanges_;
 };

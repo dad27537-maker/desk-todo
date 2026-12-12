@@ -30,6 +30,8 @@ constexpr int BlackHoleId = 4110;
 constexpr int LanTransferId = 4111;
 constexpr int ScreenshotHotkeyId = 4113;
 constexpr int ScreenshotHotkeyResetId = 4114;
+constexpr int PreviewOrganizeId = 4115;
+constexpr int UndoOrganizeId = 4116;
 constexpr int NavBaseId = 4200;
 constexpr int PageCount = 7;
 
@@ -464,12 +466,20 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         SendMessageW(startup, BM_SETCHECK, StartupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
         AddControl(context, 1, L"STATIC", L"桌面整理", 0,
             208, 32, 470, 30, window);
-        AddControl(context, 1, L"STATIC", L"保存当前布局、尺寸与文件排序", 0,
+        AddControl(context, 1, L"STATIC", L"按类型收纳桌面文件", 0,
             208, 72, 470, 28, window);
+        AddControl(context, 1, L"STATIC", L"只收纳尚未归组的项目，文件保留在原路径。", 0,
+            226, 108, 450, 28, window);
+        AddControl(context, 1, L"BUTTON", L"预览收纳…",
+            BS_OWNERDRAW | WS_TABSTOP, 226, 144, 160, 38, window, PreviewOrganizeId);
+        AddControl(context, 1, L"BUTTON", L"撤销上次收纳",
+            BS_OWNERDRAW | WS_TABSTOP, 402, 144, 160, 38, window, UndoOrganizeId);
+        AddControl(context, 1, L"STATIC", L"布局备份与还原", 0,
+            226, 229, 420, 30, window);
         AddControl(context, 1, L"BUTTON", L"备份当前布局",
-            BS_OWNERDRAW | WS_TABSTOP, 226, 118, 160, 42, window, BackupId);
+            BS_OWNERDRAW | WS_TABSTOP, 226, 267, 160, 42, window, BackupId);
         AddControl(context, 1, L"BUTTON", L"还原最近布局",
-            BS_OWNERDRAW | WS_TABSTOP, 402, 118, 160, 42, window, RestoreId);
+            BS_OWNERDRAW | WS_TABSTOP, 402, 267, 160, 42, window, RestoreId);
 
         AddControl(context, 2, L"STATIC", L"桌面搜索", 0,
             208, 32, 470, 30, window);
@@ -614,7 +624,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 card(left, top, right - left, SettingsWindowLayout::Scale(96, scale));
                 break;
             case 1:
-                card(left, top, right - left, SettingsWindowLayout::Scale(104, scale));
+                card(left, top, right - left, SettingsWindowLayout::Scale(118, scale));
+                card(left, top + SettingsWindowLayout::Scale(130, scale), right - left,
+                     SettingsWindowLayout::Scale(114, scale));
                 break;
             case 2:
                 card(left, top, right - left, SettingsWindowLayout::Scale(104, scale));
@@ -673,6 +685,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case UndoOrganizeId:
+            PostMessageW(context->owner, WM_DESKTODO_UNDO_ORGANIZE, 0, 0);
+            DestroyWindow(window);
+            return 0;
+        case PreviewOrganizeId:
+            PostMessageW(context->owner, WM_DESKTODO_PREVIEW_ORGANIZE, 0, 0);
+            DestroyWindow(window);
+            return 0;
         case BackupId: {
             const std::wstring path = LayoutBackupDialog::SelectSavePath(window);
             if (path.empty()) return 0;

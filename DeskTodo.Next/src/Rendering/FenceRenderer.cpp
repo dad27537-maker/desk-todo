@@ -145,27 +145,27 @@ bool FenceRenderer::CreateRenderTarget(HDC hdc, int w, int h) {
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
-        D2D1::ColorF(0.78f, 0.94f, 0.89f, 0.34f), &borderBrush);
+        D2D1::ColorF(0.90f, 0.94f, 1.0f, 0.30f), &borderBrush);
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
-        D2D1::ColorF(0.35f, 0.86f, 0.75f, 0.96f), &activeBorderBrush);
+        D2D1::ColorF(0.40f, 0.76f, 1.0f, 0.96f), &activeBorderBrush);
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
-        D2D1::ColorF(1.0f, 0.70f, 0.62f, 0.72f), &hoverBorderBrush);
+        D2D1::ColorF(0.85f, 0.93f, 1.0f, 0.65f), &hoverBorderBrush);
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
-        D2D1::ColorF(0.35f, 0.86f, 0.75f, 1.0f), &movingBorderBrush);
+        D2D1::ColorF(0.40f, 0.76f, 1.0f, 1.0f), &movingBorderBrush);
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
-        D2D1::ColorF(1.0f, 0.76f, 0.69f, 0.18f), &itemHoverBrush);
+        D2D1::ColorF(0.82f, 0.91f, 1.0f, 0.18f), &itemHoverBrush);
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
-        D2D1::ColorF(0.35f, 0.86f, 0.75f, 0.30f), &itemSelectedBrush);
+        D2D1::ColorF(0.40f, 0.76f, 1.0f, 0.30f), &itemSelectedBrush);
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
@@ -173,7 +173,7 @@ bool FenceRenderer::CreateRenderTarget(HDC hdc, int w, int h) {
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
-        D2D1::ColorF(0.35f, 0.86f, 0.75f, 0.28f), &dropTargetBrush);
+        D2D1::ColorF(0.40f, 0.76f, 1.0f, 0.16f), &dropTargetBrush);
     if (FAILED(hr)) return false;
 
     hr = renderTarget->CreateSolidColorBrush(
@@ -617,20 +617,12 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
     float g = GetGValue(fence.color) / 255.0f;
     float b = GetBValue(fence.color) / 255.0f;
     float a = (std::min)(fence.opacity, 0.78f);
-    const bool gameFence = fence.kind == FenceKind::Game;
-    if (gameFence) {
-        r = 0.035f;
-        g = 0.235f;
-        b = 0.215f;
-        a = (std::max)(0.82f, fence.opacity);
-    }
-
     float fx = (float)(fence.rect.left - windowOrigin.x);
     float fy = (float)(fence.rect.top - windowOrigin.y);
     float fw = (float)(fence.rect.right - fence.rect.left);
     float fh = (float)(fence.rect.bottom - fence.rect.top);
 
-    const float cornerRadius = gameFence ? 16.0f : 7.0f;
+    const float cornerRadius = 10.0f;
     D2D1_ROUNDED_RECT outerRect = D2D1::RoundedRect(
         D2D1_RECT_F{ fx, fy, fx + fw, fy + fh }, cornerRadius, cornerRadius);
 
@@ -672,9 +664,17 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
     }
 
     D2D1_ROUNDED_RECT topRound = D2D1::RoundedRect(
-        D2D1_RECT_F{ fx, fy, fx + fw, fy + titleH }, 7.0f, 7.0f);
+        D2D1_RECT_F{ fx, fy, fx + fw, fy + titleH }, cornerRadius, cornerRadius);
     if (titleBrush) renderTarget->FillRoundedRectangle(&topRound, titleBrush);
     SafeRelease(titleBrush);
+
+    const RECT handle = FenceDragHandleBounds(fence);
+    if ((isHovered || isMoving) && !IsRectEmpty(&handle)) {
+        const float left = static_cast<float>(handle.left - windowOrigin.x);
+        const float top = static_cast<float>(handle.top - windowOrigin.y + 2);
+        auto grip = D2D1::RoundedRect(D2D1::RectF(left, top, left + 34, top + 3), 1.5f, 1.5f);
+        renderTarget->FillRoundedRectangle(grip, isMoving ? movingBorderBrush : hoverBorderBrush);
+    }
 
     if (titleTextBrush) {
         ID2D1SolidColorBrush* lineBrush = (isMoving || isActive) ? activeBorderBrush : borderBrush;
@@ -687,11 +687,9 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
     // 标题文字（居中于左侧按钮和右侧按钮之间）
     const bool compactTitle = fw < 240.0f;
     if (s_titleFormat && titleTextBrush) {
-        D2D1_RECT_F titleTextRect = gameFence
-            ? D2D1_RECT_F{ fx + 72, fy, fx + fw - 42, fy + titleH }
-            : (compactTitle
-                ? D2D1_RECT_F{ fx + 34, fy, fx + fw - 70, fy + titleH }
-                : D2D1_RECT_F{ fx + 72, fy, fx + fw - 112, fy + titleH });
+        D2D1_RECT_F titleTextRect = compactTitle
+            ? D2D1_RECT_F{ fx + 34, fy, fx + fw - 70, fy + titleH }
+            : D2D1_RECT_F{ fx + 72, fy, fx + fw - 112, fy + titleH };
         renderTarget->DrawText(fence.title.c_str(), (UINT32)fence.title.size(),
                                s_titleFormat, &titleTextRect, titleTextBrush,
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -711,24 +709,17 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
         }
 
         // 左侧：锁图标（带动画）
-        if (!compactTitle || gameFence) {
+        if (!compactTitle) {
             DrawLockIconWithAnimation(fence, fx + 48.0f, cy, 12.0f);
-
-            // Game cards have one launcher, so grid/list switching is not useful.
-            if (!gameFence) {
-                DrawViewToggleIcon(fx + fw - 86.0f, cy,
-                                   fence.viewMode == FenceViewMode::List);
-            }
+            DrawViewToggleIcon(fx + fw - 86.0f, cy, fence.viewMode == FenceViewMode::List);
         }
-        if (!gameFence) {
-            DrawSearchIcon(fx + fw - 52.0f, cy, fence.searchActive);
-        }
+        DrawSearchIcon(fx + fw - 52.0f, cy, fence.searchActive);
 
-        // 右侧：菜单按钮（三横线）
         const float menuX = fx + fw - 18.0f;
-        renderTarget->DrawLine({ menuX - 6, cy - 5 }, { menuX + 6, cy - 5 }, titleTextBrush, 1.0f);
-        renderTarget->DrawLine({ menuX - 6, cy }, { menuX + 6, cy }, titleTextBrush, 1.0f);
-        renderTarget->DrawLine({ menuX - 6, cy + 5 }, { menuX + 6, cy + 5 }, titleTextBrush, 1.0f);
+        for (int dot = -1; dot <= 1; ++dot) {
+            auto circle = D2D1::Ellipse({menuX + dot * 4.5f, cy}, 1.3f, 1.3f);
+            renderTarget->FillEllipse(&circle, titleTextBrush);
+        }
     }
 
     if (!fence.collapsed && fence.dropTarget && dropTargetBrush) {
@@ -797,16 +788,6 @@ void FenceRenderer::DrawFence(const Fence& fence, bool isActive, bool isHovered,
         }
     }
     renderTarget->PopAxisAlignedClip();
-
-    if (gameFence && !fence.items.empty() && s_bodyFormat && titleTextBrush) {
-        const std::wstring hint = L"\u53cc\u51fb\u542f\u52a8";
-        D2D1_RECT_F hintRect{
-            fx + 16.0f, fy + fh - 34.0f, fx + fw - 16.0f, fy + fh - 10.0f
-        };
-        renderTarget->DrawText(hint.c_str(), static_cast<UINT32>(hint.size()),
-                               s_bodyFormat, &hintRect, titleTextBrush);
-    }
-    if (gameFence) return;
 
     RECT contentRect = fence.rect;
     contentRect.top += FENCE_TITLE_BAR_HEIGHT + (fence.searchActive ? 36 : 0);
@@ -907,7 +888,7 @@ void FenceRenderer::DrawEmptyText(const Fence& fence, POINT windowOrigin) {
     D2D1_RECT_F contentRect = { fx + 8, fy + titleH + searchOffset + 8, fx + fw - 8, fy + fh - 8 };
     std::wstring emptyText = fence.kind == FenceKind::Game
         ? L"\u62d6\u5165\u4e00\u4e2a .lnk / .url / .exe \u6e38\u620f\u542f\u52a8\u9879"
-        : L"\u7a7a\u683c\u5b50";
+        : (fence.isMappedFolder ? L"拖入文件以移至映射文件夹" : L"拖入文件以收纳到此格子");
     renderTarget->DrawText(emptyText.c_str(), (UINT32)emptyText.size(),
                            s_bodyFormat, &contentRect, titleTextBrush);
 }
@@ -952,6 +933,17 @@ void FenceRenderer::DrawGhostIcon(const GhostIcon& ghost, ID2D1Bitmap* icon, POI
         renderTarget->DrawText(ghost.name.c_str(), (UINT32)ghost.name.size(),
                                s_ghostTextFormat, &textRect, itemTextBrush);
     }
+}
+
+void FenceRenderer::DrawInsertionMarker(const Fence& fence, POINT pointer, POINT windowOrigin) {
+    if (!renderTarget || !movingBorderBrush || fence.kind != FenceKind::Standard || fence.collapsed) return;
+    RECT marker{}, viewport = fence.rect;
+    viewport.top += FENCE_TITLE_BAR_HEIGHT + (fence.searchActive ? 36 : 0);
+    GridLayoutService::GetItemInsertionIndex(pointer, fence.items, fence.viewMode, &marker);
+    if (!IntersectRect(&marker, &viewport, &marker)) return;
+    OffsetRect(&marker, -windowOrigin.x, -windowOrigin.y);
+    renderTarget->FillRectangle(D2D1::RectF(static_cast<float>(marker.left), static_cast<float>(marker.top),
+        static_cast<float>(marker.right), static_cast<float>(marker.bottom)), movingBorderBrush);
 }
 
 void FenceRenderer::DrawDropTargetHighlight(const Fence& fence, POINT windowOrigin) {

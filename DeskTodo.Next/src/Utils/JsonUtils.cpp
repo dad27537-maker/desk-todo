@@ -352,6 +352,18 @@ std::wstring JsonSerialize(const std::vector<Fence>& fences) {
         os << L"      \"collapsed\": " << (f.collapsed ? L"true" : L"false") << L",\n";
         os << L"      \"sortByExtension\": " << (f.sortByExtension ? L"true" : L"false") << L",\n";
         os << L"      \"expandedHeight\": " << f.expandedHeight << L",\n";
+        os << L"      \"snapMode\": " << static_cast<int>(f.snapMode) << L",\n";
+        os << L"      \"organizeCategory\": \"" << JsonEscape(f.organizeCategory) << L"\",\n";
+        auto writeStrings = [&](const wchar_t* key, const std::vector<std::wstring>& values) {
+            os << L"      \"" << key << L"\": [";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) os << L", ";
+                os << L"\"" << JsonEscape(values[i]) << L"\"";
+            }
+            os << L"],\n";
+        };
+        writeStrings(L"organizeExtensions", f.organizeExtensions);
+        writeStrings(L"lastOrganizedPaths", f.lastOrganizedPaths);
         os << L"      \"zOrder\": " << f.zOrder << L",\n";
         os << L"      \"folderPath\": \"" << JsonEscape(f.folderPath) << L"\",\n";
         os << L"      \"isMappedFolder\": " << (f.isMappedFolder ? L"true" : L"false") << L",\n";
@@ -479,6 +491,17 @@ bool ParseFence(JsonReader& reader, Fence& fence) {
             if (!reader.ParseBoolean(fence.locked)) return false;
         } else if (key == L"collapsed") {
             if (!reader.ParseBoolean(fence.collapsed)) return false;
+        } else if (key == L"snapMode") {
+            int mode = 0;
+            if (!ParseInteger(reader, mode)) return false;
+            if (mode >= 0 && mode <= static_cast<int>(FenceSnapMode::Free))
+                fence.snapMode = static_cast<FenceSnapMode>(mode);
+        } else if (key == L"organizeCategory") {
+            if (!reader.ParseString(fence.organizeCategory)) return false;
+        } else if (key == L"organizeExtensions") {
+            if (!ParseStringArray(reader, fence.organizeExtensions)) return false;
+        } else if (key == L"lastOrganizedPaths") {
+            if (!ParseStringArray(reader, fence.lastOrganizedPaths)) return false;
         } else if (key == L"sortByExtension") {
             if (!reader.ParseBoolean(fence.sortByExtension)) return false;
         } else if (key == L"expandedHeight") {

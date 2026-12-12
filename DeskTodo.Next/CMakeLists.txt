@@ -11,6 +11,9 @@ add_definitions(-DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -D_NOMINMAX -D_CRT_SE
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "src/*.cpp" "src/*.h" "src/*.rc")
 list(FILTER SOURCES EXCLUDE REGEX "Components/BlackHole/(GhosttyBlackHolePort|GhosttyConfigCompat)\\.cpp$")
 add_executable(DeskTodo.Next WIN32 ${SOURCES})
+add_custom_command(TARGET DeskTodo.Next POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/DeskBox" "$<TARGET_FILE_DIR:DeskTodo.Next>/licenses/DeskBox")
 target_include_directories(DeskTodo.Next PRIVATE src)
 if(MSVC)
     target_compile_options(DeskTodo.Next PRIVATE "/FIWindows.h")
@@ -27,6 +30,7 @@ target_link_libraries(DeskTodo.Next PRIVATE
     winhttp elscore crypt32 gdiplus uxtheme)
 
 add_executable(DeskTodoNativeSmoke
+    src/Services/DesktopOrganization.cpp
     tests/native-smoke.cpp
     src/App/AppCommand.cpp
     src/Services/FileMoveService.cpp
@@ -67,6 +71,7 @@ target_link_libraries(DeskTodoFenceRendererSmoke PRIVATE
     d2d1 dwrite shell32 shcore ole32 gdi32 user32 kernel32)
 
 add_executable(DeskTodoLogicalFenceSmoke
+    src/Services/DesktopOrganization.cpp
     tests/logical-fence-smoke.cpp
     src/Managers/FenceManager.cpp
     src/Services/ConfigService.cpp

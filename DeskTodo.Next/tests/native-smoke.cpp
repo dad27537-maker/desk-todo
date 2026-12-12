@@ -19,6 +19,7 @@
 #include "Services/GridLayoutService.h"
 #include "Services/ConfigService.h"
 #include "Services/DesktopIconLayoutService.h"
+#include "Services/DesktopOrganization.h"
 #include "Services/MonitorService.h"
 #include "Services/SnapManager.h"
 #include "Services/ShellIntegrationService.h"
@@ -351,6 +352,16 @@ int main() {
           restored[0].monitorPlacement.monitorId == L"monitor-device-path" &&
           restored[0].monitorPlacement.x96 == 12,
           "game kind and monitor-relative placement survive round trip");
+    Fence preferences = fence;
+    preferences.snapMode = FenceSnapMode::Free;
+    preferences.organizeCategory = L"文档";
+    std::vector<Fence> restoredPreferences;
+    Check(JsonDeserialize(JsonSerialize({preferences}), restoredPreferences, nullptr) &&
+          restoredPreferences.size() == 1 && restoredPreferences[0].snapMode == FenceSnapMode::Free &&
+          restoredPreferences[0].organizeCategory == preferences.organizeCategory,
+          "per-fence interaction settings and filing route survive reload");
+    Check(incompletePlacements.size() == 1 && incompletePlacements[0].snapMode == FenceSnapMode::Spaced,
+          "older layouts open with spaced snapping");
     Check(json.find(L"\"coordinateSpace\": \"monitorRelative96Dpi\"") != std::wstring::npos,
           "configuration declares monitor-relative 96-DPI coordinates");
     std::vector<Fence> rejectedFences{ fence };
@@ -550,6 +561,16 @@ int main() {
           "list mode uses the enlarged thirty-four pixel row height");
 
     std::vector<DesktopItem> reorderItems;
+    std::vector<DesktopItem> filteredRows(4);
+    filteredRows[0].filtered = filteredRows[2].filtered = true;
+    GridLayoutService::LayoutItemsList(narrowContent, filteredRows, 17);
+    const RECT lastRow = filteredRows.back().hitRect;
+    RECT insertionMark{};
+    Check(GridLayoutService::GetItemInsertionIndex({lastRow.left, lastRow.top}, filteredRows,
+              FenceViewMode::List, &insertionMark) == 3 && insertionMark.top == lastRow.top,
+          "filtered scrolled drop uses the underlying row shown by the insertion marker");
+    Check(GridLayoutService::GetItemInsertionIndex({lastRow.left, lastRow.bottom}, filteredRows,
+              FenceViewMode::List) == 4, "drop below the final visible row appends");
     DesktopItem r1; r1.name = L"first.txt";
     DesktopItem r2; r2.name = L"second.txt";
     DesktopItem r3; r3.name = L"third.txt";
@@ -625,6 +646,16 @@ int main() {
     MonitorService::ApplyFenceBounds(spanningFence, boundaryTopology);
     Check(EqualRect(&spanningFence, &expectedSpanningFence),
           "cross-screen bounds do not depend on monitor identity enumeration order");
+    auto stacked = boundaryTopology;
+    stacked.monitors[0].workArea = stacked.monitors[0].monitorRect = {0, -900, 1600, 0};
+    stacked.monitors[1].workArea = stacked.monitors[1].monitorRect = {0, 0, 1600, 900};
+    RECT acrossSeam{200, -20, 560, 220};
+    MonitorService::ApplyFenceBounds(acrossSeam, stacked);
+    Check(acrossSeam.top == -20 && MonitorService::SpansWorkAreas(acrossSeam, stacked),
+          "drag into the upper display follows the pointer before most of the card crosses");
+    stacked.monitors.erase(stacked.monitors.begin());
+    MonitorService::ApplyFenceBounds(acrossSeam, stacked);
+    Check(acrossSeam.top == 0, "once the upper monitor disconnects the reachable title is bounded again");
 
     const fs::path iconDesktopRoot = root / "desktop-icon-layout";
     fs::create_directories(iconDesktopRoot, ec);
@@ -828,6 +859,17 @@ int main() {
           recoveryPositions[primaryIcon.wstring()].x == 350 && recoveryPositions[primaryIcon.wstring()].y == 250 &&
           recoveryPositions[secondaryIcon.wstring()].x == 2070 && recoveryPositions[secondaryIcon.wstring()].y == 150,
           "later verification does not reapply old positions or displace an already restored icon");
+    batchRecovery.BeginTopologyRecovery(dualTopology);
+    batchRecovery.ProcessTopologyRecoveryBatch(32);
+    batchRecovery.ProcessTopologyRecoveryBatch(32);
+    Check(recoveryBatchCalls == 1 && !batchRecovery.HasPendingTopologyRecovery(),
+          "already aligned desktop does not receive a redundant shell write");
+    batchRecovery.BeginTopologyRecovery(dualTopology);
+    recoveryPositions[secondaryIcon.wstring()] = {450, 600};
+    batchRecovery.ProcessTopologyRecoveryBatch(32, {secondaryIcon.wstring()});
+    batchRecovery.ProcessTopologyRecoveryBatch(32);
+    Check(recoveryBatchCalls == 1 && !batchRecovery.HasPendingTopologyRecovery(),
+          "newly grouped icons are excluded during pending recovery");
     // One icon's delayed recovery must not undo a successful icon's later
     // native move to the negative-coordinate second monitor.
     auto leftTopology = dualTopology;
@@ -900,9 +942,30 @@ int main() {
     }
     Check(folderReturned && shortcutReturned,
           "screen power cycle restores folder and shortcut to their new second-screen locations");
+    DesktopIconLayoutService passive(ReadRecoveryPosition);
+    Check(passive.UpdateFromPositions(dualTopology, {{primaryIcon.wstring(), {100, 100}},
+        {secondaryIcon.wstring(), {200, 100}}, {draggedFolder.wstring(), {300, 100}}}),
+        "seed layout before an Explorer reshuffle");
+    recoveryPositions = {{primaryIcon.wstring(), {100, 500}}, {secondaryIcon.wstring(), {200, 500}},
+        {draggedFolder.wstring(), {300, 500}}};
+    POINT sampled{};
+    Check(passive.CaptureStable(dualTopology) &&
+        DesktopIconLayoutService::ResolveOnlinePoint(passive.Anchors().front(), dualTopology, sampled) &&
+        sampled.y == 100, "one mass rearrangement sample does not overwrite stable coordinates");
+    Check(passive.CaptureStable(dualTopology) &&
+        DesktopIconLayoutService::ResolveOnlinePoint(passive.Anchors().front(), dualTopology, sampled) &&
+        sampled.y == 500, "a confirmed desktop arrangement can still be saved");
     SetEnvironmentVariableW(L"DESKTODO_DESKTOP_ROOT", nullptr);
     SetEnvironmentVariableW(L"DESKTODO_DATA_ROOT", nullptr);
 
+    const RECT filingArea{-1920, -100, 0, 940};
+    Fence occupied;
+    occupied.monitorOnline = true;
+    occupied.rect = DesktopOrganization::NextBounds(filingArea, {});
+    auto secondBounds = DesktopOrganization::NextBounds(filingArea, {occupied});
+    Check(occupied.rect.right == -16 && occupied.rect.top == -84 &&
+          secondBounds.top == occupied.rect.bottom + 12 && secondBounds.left == occupied.rect.left,
+          "organizer fills a negative-coordinate work area from the upper right without overlap");
     std::vector<DesktopItem> gameItems(1);
     gameItems[0].name = L"Game";
     GridLayoutService::LayoutGameLauncher({ 100, 100, 460, 340 }, gameItems);
@@ -1121,11 +1184,11 @@ int main() {
               "fence snap guide stays within the two participating fences");
     }
     const SnapResult desktopOnlySnap = snapManager.ApplySnap(
-        movingFence.id, movingFence.rect, { movingFence },
-        snapTopology);
+        movingFence.id, {-998, -997, -898, -897}, { movingFence },
+        snapTopology, FenceSnapMode::Classic);
     Check(!desktopOnlySnap.snappedX && !desktopOnlySnap.snappedY &&
               desktopOnlySnap.lines.empty(),
-          "desktop edges do not create magnetic snap candidates");
+          "classic snapping keeps desktop edges free");
 
     Fence boundaryMoving;
     boundaryMoving.id = L"boundary-moving";
@@ -1140,6 +1203,31 @@ int main() {
               crossMonitorSnap.lines.empty(),
           "fence snapping never crosses monitor boundaries");
 
+    auto moveAt = [&](LONG x) {
+        return snapManager.ApplySnap(movingFence.id, {x, 20, x + 100, 120},
+            {targetFence}, snapTopology);
+    };
+    snapManager.Clear();
+    Check(moveAt(-4).snappedRect.right == 104, "adjacent edges engage at eight DIPs with a five DIP gap");
+    Check(moveAt(16).snappedRect.right == 104, "sticky edge holds at twelve DIPs");
+    Check(!moveAt(17).snappedX, "sticky edge releases beyond twelve DIPs");
+    Check(snapManager.ApplySnap(movingFence.id, {3, 20, 103, 120}, {targetFence},
+        snapTopology, FenceSnapMode::Flush).snappedRect.right == 109, "flush mode leaves no gap");
+    Check(!snapManager.ApplySnap(movingFence.id, {3, 20, 103, 120}, {targetFence},
+        snapTopology, FenceSnapMode::Free).snappedX, "free mode bypasses magnetic placement");
+    auto resize = snapManager.ApplySnap(movingFence.id, {3, 20, 103, 120}, {targetFence},
+        snapTopology, FenceSnapMode::Spaced, ResizeEdge::Right);
+    Check(resize.snappedRect.left == 3 && resize.snappedRect.right == 104 &&
+        resize.snappedRect.top == 20, "resizing snaps only the edge being dragged");
+    snapTopology.monitors[1].dpiX = snapTopology.monitors[1].dpiY = 144;
+    snapTopology.monitors[1].workArea.bottom = 940;
+    auto workSnap = snapManager.ApplySnap(movingFence.id, {1890, 829, 1990, 929}, {},
+        snapTopology);
+    Check(workSnap.snappedRect.right == 2000 && workSnap.snappedRect.bottom == 940 &&
+          workSnap.lines.size() == 2 && workSnap.lines.front().start.y == 840,
+          "150 percent monitor uses scaled thresholds and short taskbar-safe edge guides");
+    targetFence.monitorPlacement = {L"disconnected", 0, 0, 100, 100, 100, true};
+    Check(!moveAt(0).snappedX, "offline fence geometry cannot attract a drag on the remaining monitor");
     fs::remove_all(root, ec);
     std::cout << "DeskTodo.Next native checks: " << checks
               << ", failures: " << failures << '\n';

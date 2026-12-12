@@ -254,11 +254,40 @@ int wmain(int argc, wchar_t** argv) {
     const bool mappedRejectsLogical = mappedFence &&
         !reloaded.AddLogicalItem(mappedFence->id, mappedSource.wstring());
     FileMoveService mappedMover;
+    auto awaitMapped = [&](const std::wstring& name) {
+        if (!mappedFence) return false;
+        for (int i = 0; i < 150; ++i) {
+            reloaded.PollMappedFolders();
+            if (
+                (name.empty() ? mappedFence->items.empty() :
+                 mappedFence->items.size() == 1 && mappedFence->items.front().name == name))
+                return true;
+            Sleep(20);
+        }
+        return false;
+    };
+    const bool watchingEmpty = awaitMapped(L"");
     std::wstring mappedPath;
     const bool mappedStillMovesPhysically = mappedFence &&
         mappedMover.MoveToDirectory(mappedSource.wstring(), mappedFence->folderPath,
             false, &mappedPath) == FileMoveResult::Success &&
         !fs::exists(mappedSource) && fs::exists(mappedPath);
+    const bool mappedArrived = mappedStillMovesPhysically && awaitMapped(L"mapped.txt");
+    fs::rename(mappedFolder / L"mapped.txt", mappedFolder / L"renamed.txt", error);
+    const bool mappedRenamed = !error && awaitMapped(L"renamed.txt");
+    fs::remove(mappedFolder / L"renamed.txt", error);
+    const bool liveMapped = watchingEmpty && mappedArrived && mappedRenamed && !error && awaitMapped(L"");
+    const auto mappedA = mappedFolder / L"A.txt", mappedB = mappedFolder / L"B.txt";
+    { std::ofstream(mappedA) << "A"; std::ofstream(mappedB) << "B"; }
+    std::wstring previousDrop;
+    for (int i = 0; mappedFence && mappedFence->items.size() != 2 && i < 150; ++i) {
+        reloaded.PollMappedFolders();
+        Sleep(20);
+    }
+    const bool mappedOrder = mappedFence && mappedFence->items.size() == 2 &&
+        reloaded.InsertMappedDrop(mappedFence->id, mappedB.wstring(), {0, 0}, previousDrop) &&
+        reloaded.InsertMappedDrop(mappedFence->id, mappedA.wstring(), {0, 0}, previousDrop) &&
+        mappedFence->items.front().name == L"B.txt" && mappedFence->items.back().name == L"A.txt";
 
     const fs::path gameLauncher = desktop / L"SampleGame.exe";
     const fs::path secondLauncher = desktop / L"SecondGame.lnk";
@@ -423,7 +452,83 @@ int wmain(int argc, wchar_t** argv) {
     fs::create_directories(projectFolder, error);
     { std::ofstream stream(projectFolder / L"visible.txt", std::ios::binary);
       stream << "visible through fence path"; }
-    const int organizedCount = reloaded.AutoOrganizeDesktop();
+    const size_t countBeforePreview = reloaded.GetAllFencesRef().size();
+    std::vector<DesktopOrganizeGroup> preview;
+    const bool previewReadOnly = reloaded.PlanDesktopOrganization(preview) && !preview.empty() &&
+        reloaded.GetAllFencesRef().size() == countBeforePreview;
+    const int organizedCount = reloaded.ApplyDesktopOrganization(preview);
+    const size_t countAfterFiling = reloaded.GetAllFencesRef().size();
+    const bool repeatFiling = reloaded.ApplyDesktopOrganization(preview) == 0 &&
+        reloaded.AutoOrganizeDesktop() == 0 && reloaded.GetAllFencesRef().size() == countAfterFiling &&
+        reloaded.IsLogicalItem(sourceFence, repairedDesktopItem.wstring());
+    std::wstring documentFenceId;
+    for (const auto& f : reloaded.GetAllFencesRef()) {
+        if (f.organizeCategory == L"文档") documentFenceId = f.id;
+    }
+    const fs::path nextDocument = desktop / L"next.txt";
+    { std::ofstream(nextDocument) << "new document"; }
+    const bool reusedCategory = !documentFenceId.empty() &&
+        reloaded.RenameFence(documentFenceId, L"My documents") && reloaded.AutoOrganizeDesktop() == 1 &&
+        reloaded.IsLogicalItem(documentFenceId, nextDocument.wstring()) &&
+        reloaded.GetAllFencesRef().size() == countAfterFiling;
+    const auto waitingDocument = desktop / L"waiting.txt";
+    { std::ofstream(waitingDocument) << "wait for the destination monitor"; }
+    std::vector<DesktopOrganizeGroup> beforeRuleChange;
+    reloaded.PlanDesktopOrganization(beforeRuleChange);
+    reloaded.SetOrganizeCategory(sourceFence, L"文档");
+    const bool stalePreviewSkipped = reloaded.ApplyDesktopOrganization(beforeRuleChange) == 0;
+    Fence* filingFence = reloaded.GetFenceById(sourceFence);
+    bool deferredOffline = false;
+    if (filingFence) {
+        filingFence->monitorOnline = false;
+        deferredOffline = reloaded.AutoOrganizeDesktop() == 0 &&
+            !reloaded.IsLogicalItem(sourceFence, waitingDocument.wstring());
+        filingFence->monitorOnline = true;
+    }
+    const bool customRoute = deferredOffline && stalePreviewSkipped && reloaded.AutoOrganizeDesktop() == 1 &&
+        reloaded.IsLogicalItem(sourceFence, waitingDocument.wstring()) &&
+        reloaded.IsLogicalItem(documentFenceId, nextDocument.wstring());
+    const auto firstPdf = desktop / L"first.PDF";
+    const auto secondPdf = desktop / L"second.pdf";
+    const auto ignored = desktop / L"download.crdownload";
+    const auto changed = desktop / L"changed.pdf";
+    const auto unchecked = desktop / L"unchecked.pdf";
+    for (const auto& path : {firstPdf, secondPdf, ignored, changed, unchecked})
+        std::ofstream(path) << "initial";
+    bool rulesOk = reloaded.SetOrganizeCategory(documentFenceId, L"PDF") &&
+        reloaded.SetOrganizeExtensions(targetFence, L"PDF，.pdf") &&
+        !reloaded.SetOrganizeExtensions(targetFence, L"*.pdf");
+    std::vector<DesktopOrganizeGroup> selective;
+    rulesOk = rulesOk && reloaded.PlanDesktopOrganization(selective) && selective.size() == 1 &&
+        selective.front().targetId == targetFence && selective.front().items.size() == 4;
+    for (auto& group : selective)
+        for (auto& entry : group.items) if (entry.path == unchecked.wstring()) entry.selected = false;
+    { std::ofstream(changed) << "modified since preview"; }
+    HANDLE lockedConfig = CreateFileW((root / L"data" / L"config.json").c_str(), GENERIC_READ,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool rollback = false;
+    if (lockedConfig != INVALID_HANDLE_VALUE) {
+        rollback = reloaded.ApplyDesktopOrganization(selective) == -1 &&
+            !reloaded.IsLogicalItem(targetFence, firstPdf.wstring()) && reloaded.LastOrganizationCount() == 1;
+        CloseHandle(lockedConfig);
+    }
+    const bool selectiveApply = reloaded.ApplyDesktopOrganization(selective) == 2 &&
+        reloaded.LastOrganizationCount() == 2 && !reloaded.IsLogicalItem(targetFence, changed.wstring()) &&
+        !reloaded.IsLogicalItem(targetFence, unchecked.wstring()) &&
+        reloaded.InsertItemsAt(targetFence, {secondPdf.wstring(), firstPdf.wstring()}, 0) &&
+        reloaded.GetFenceById(targetFence)->items.at(0).name == secondPdf.filename().wstring() &&
+        reloaded.GetFenceById(targetFence)->items.at(1).name == firstPdf.filename().wstring();
+    bool historyPersisted = false;
+    for (const auto& saved : ConfigService().LoadFences()) {
+        if (saved.id == targetFence) historyPersisted = saved.lastOrganizedPaths.size() == 2 &&
+            saved.organizeExtensions == std::vector<std::wstring>{L".pdf"};
+    }
+    const bool undoOk = reloaded.MoveLogicalItem(targetFence, sourceFence, firstPdf.wstring()) &&
+        reloaded.UndoLastOrganization() == 1 && !reloaded.LastOrganizationCount() &&
+        reloaded.IsLogicalItem(sourceFence, firstPdf.wstring()) &&
+        !reloaded.IsLogicalItem(targetFence, secondPdf.wstring()) && fs::exists(secondPdf) &&
+        reloaded.SetOrganizeExtensions(targetFence, L"") && reloaded.AutoOrganizeDesktop() == 3 &&
+        reloaded.IsLogicalItem(documentFenceId, secondPdf.wstring());
     bool copiedIntoStorage = false;
     const fs::path storage = root / L"data" / L"Fences";
     if (fs::exists(storage)) {
@@ -580,11 +685,13 @@ int wmain(int argc, wchar_t** argv) {
         persistedLocked && persistedExternal &&
         persistedTwinOrigins && persistedPublic &&
         removed && stayedInPlaceAfterRemove && mappedRejectsLogical &&
-        mappedStillMovesPhysically && gameAcceptsOneLauncher &&
+        mappedStillMovesPhysically && liveMapped && mappedOrder && gameAcceptsOneLauncher &&
+        rulesOk && rollback && selectiveApply && historyPersisted && undoOk &&
         gameRejectsUnsupportedAndSecond && disconnectPreservesAnchor &&
         offlineItemOriginIsDeferred && offlineAnchorSurvivesFenceMove &&
         reconnectRestoresItemOrigin &&
-        reconnectRestoresRelativePlacement && oneSourceAfterOrganize &&
+        reconnectRestoresRelativePlacement && oneSourceAfterOrganize && previewReadOnly &&
+        repeatFiling && reusedCategory && customRoute &&
         replacementMonitorRecovered && removedPrimaryAnchorPreserved &&
         releasedOnExit && legacyHiddenAttributesCleared &&
         corruptManagerPreserved && emptyLayoutPreserved && shortcutCount == 0;
@@ -599,6 +706,10 @@ int wmain(int argc, wchar_t** argv) {
                << L", shortcut-coalesced=" << shortcutMirrorCoalesced
                << L", persisted=" << (persistedLocked && persistedExternal)
                << L", mapped-move=" << mappedStillMovesPhysically
+               << L", mapped-live=" << liveMapped << L", rules=" << rulesOk
+               << L", mapped-order=" << mappedOrder
+               << L", rollback=" << rollback << L", selective=" << selectiveApply
+               << L", history=" << historyPersisted << L", undo=" << undoOk
                << L", game-launcher="
                << (gameAcceptsOneLauncher && gameRejectsUnsupportedAndSecond)
                << L", monitor-reconnect="
@@ -610,6 +721,9 @@ int wmain(int argc, wchar_t** argv) {
                << L", monitor-id-recovery=" << replacementMonitorRecovered
                << L", removed-primary-anchor=" << removedPrimaryAnchorPreserved
                << L", logical-organize=" << oneSourceAfterOrganize
+               << L", preview=" << previewReadOnly << L", repeat-filing=" << repeatFiling
+               << L", reused-category=" << reusedCategory
+               << L", offline-filing-rule=" << customRoute
                << L", exit-restored=" << releasedOnExit
                << L", legacy-hidden-cleared=" << legacyHiddenAttributesCleared
                << L", corrupt-config-preserved=" << corruptManagerPreserved

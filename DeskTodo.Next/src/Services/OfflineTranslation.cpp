@@ -85,7 +85,8 @@ Worker& LocalWorker() { static Worker worker; return worker; }
 }
 void OfflineTranslation::PrepareForScreenshot(const std::wstring& source, const std::wstring& target) {
     if ((source==L"auto" || source==L"en") && target==L"zh-Hans") LocalWorker().Prepare(L" en zh");
-    if ((source==L"auto" || source==L"zh-Hans") && target==L"en") LocalWorker().Prepare(L" zh en");
+    else if (source==L"zh-Hans" && target==L"en") LocalWorker().Prepare(L" zh en");
+    else LocalWorker().Prepare(L"");
 }
 bool OfflineTranslation::Translate(const std::vector<std::wstring>& texts, const std::wstring& source, const std::wstring& target,
     std::vector<std::wstring>& translations, std::wstring& error, const std::atomic<bool>& cancelled) {

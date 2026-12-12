@@ -3,12 +3,30 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <map>
 #include "Models/Fence.h"
 #include "Models/DesktopItem.h"
+#include "Services/DesktopOrganization.h"
 
 class ConfigService;
 class IconCache;
 class TooltipService;
+
+struct DesktopOrganizeItem {
+    std::wstring path;
+    FILETIME created{};
+    FILETIME modified{};
+    ULONGLONG size = 0;
+    bool selected = true;
+};
+
+struct DesktopOrganizeGroup {
+    std::wstring category;
+    std::vector<DesktopOrganizeItem> items;
+    std::wstring targetId;
+};
+
+inline constexpr auto& DesktopOrganizeCategories = DesktopOrganization::Categories;
 
 enum class DesktopOriginResolution {
     Missing,
@@ -81,6 +99,9 @@ public:
 
     // 重排序：将指定项移动到目标点对应的顺序位置（不保存坐标）
     bool ReorderItemAtPoint(const std::wstring& fenceId, const std::wstring& itemName, POINT point);
+    bool InsertItemsAt(const std::wstring& fenceId, const std::vector<std::wstring>& identities, int index);
+    bool InsertMappedDrop(const std::wstring& fenceId, const std::wstring& path,
+                          POINT point, std::wstring& previous);
 
     // 调整格子尺寸
     bool ResizeFence(
@@ -90,6 +111,12 @@ public:
 
     // 一键整理桌面：扫描桌面文件按类型分到格子
     int AutoOrganizeDesktop();
+    bool PlanDesktopOrganization(std::vector<DesktopOrganizeGroup>& groups) const;
+    int ApplyDesktopOrganization(const std::vector<DesktopOrganizeGroup>& groups);
+    bool SetOrganizeCategory(const std::wstring& fenceId, const std::wstring& category);
+    bool SetOrganizeExtensions(const std::wstring& fenceId, const std::wstring& extensions);
+    size_t LastOrganizationCount() const;
+    int UndoLastOrganization();
 
     // 显隐所有格子
     void SetAllVisible(bool visible);
@@ -103,6 +130,7 @@ public:
         const std::wstring& fenceId,
         bool syncDesktop = true);
     void RefreshAllFenceItems();
+    bool PollMappedFolders();
     void LayoutFenceItems(const std::wstring& fenceId);
     int HitTestItem(POINT screenPt, std::wstring& outFenceId) const;
     void ClearItemHover(const std::wstring& fenceId);
@@ -116,12 +144,15 @@ public:
         const std::wstring& fenceId,
         const MonitorService::DisplayTopologySnapshot* topology = nullptr);
     bool RepairFencePositions();
-    void SaveConfig();
+    bool SaveConfig();
     // 退出时恢复逻辑桌面成员的原生图标显示；不移动成员的真实路径。
     bool ReleaseFenceItemsToDesktop();
     IconCache* GetIconCache() const { return iconCache.get(); }
 
 private:
+    struct FolderWatch;
+    std::map<std::wstring, std::shared_ptr<FolderWatch>> folderWatches;
+    void ApplyScannedItems(Fence& fence, std::vector<DesktopItem> scanned);
     HINSTANCE hInstance = nullptr;
     std::vector<Fence> fences;
     std::unique_ptr<ConfigService> configService;
@@ -133,6 +164,8 @@ private:
     bool configWritesEnabled = false;
 
     void GenerateDefaultFences();
+    Fence* AppendFenceAt(POINT point, const std::wstring& title,
+                         const std::wstring& folderPath, bool mappedFolder);
     void SyncItemOrder(Fence& fence);
     std::wstring CreateFenceId() const;
     void ApplySearchFilter(Fence& fence);

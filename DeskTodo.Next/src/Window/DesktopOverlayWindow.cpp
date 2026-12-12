@@ -1,4 +1,5 @@
 #include "DesktopOverlayWindow.h"
+#include "OrganizationDialog.h"
 #include "App/AppCommand.h"
 #include "Managers/FenceManager.h"
 #include "Services/MonitorService.h"
@@ -38,6 +39,7 @@ static const wchar_t WINDOW_CLASS[] = L"DeskTodoNext_Overlay";
 static constexpr int DRAG_START_THRESHOLD = 4;
 static constexpr int ITEM_DRAG_START_THRESHOLD = 4;
 static constexpr UINT_PTR LOGICAL_ICON_SYNC_TIMER_ID = 1006;
+static constexpr UINT_PTR MAPPED_FOLDER_TIMER_ID = 1016;
 static constexpr UINT_PTR CAPTURE_START_TIMER_ID = 1008;
 static constexpr UINT_PTR DISPLAY_TOPOLOGY_TIMER_ID = 1009;
 static constexpr UINT WM_DESKTODO_DESKTOP_VIEW_EVENT = WM_APP + 70;
@@ -105,12 +107,7 @@ public:
         IDataObject* dataObject, DWORD, POINTL point,
         DWORD* effect) override {
         acceptsFiles_ = HasFileDrop(dataObject);
-        if (effect) {
-            *effect = acceptsFiles_
-                ? ResolveEffect(*effect, ToPoint(point))
-                : DROPEFFECT_NONE;
-        }
-        return S_OK;
+        return DragOver(0, point, effect);
     }
 
     HRESULT STDMETHODCALLTYPE DragOver(
@@ -119,11 +116,13 @@ public:
             *effect = acceptsFiles_
                 ? ResolveEffect(*effect, ToPoint(point))
                 : DROPEFFECT_NONE;
+            UpdateHint(*effect != DROPEFFECT_NONE, ToPoint(point));
         }
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE DragLeave() override {
+        UpdateHint(false, {});
         acceptsFiles_ = false;
         return S_OK;
     }
@@ -140,6 +139,7 @@ public:
             explicit DropGuard(bool& value) : active(value) { active = true; }
             ~DropGuard() { active = false; }
         } guard(inDrop_);
+        UpdateHint(false, {});
         const POINT screenPoint = ToPoint(point);
         const DWORD requested = effect ? *effect : DROPEFFECT_COPY;
         const DWORD resolved = ResolveEffect(requested, screenPoint);
@@ -303,6 +303,17 @@ private:
         if (ida) GlobalUnlock(medium.hGlobal);
         ReleaseStgMedium(&medium);
         return paths;
+    }
+
+    void UpdateHint(bool accepted, POINT point) {
+        if (!owner_) return;
+        auto& id = owner_->externalDropFenceId;
+        const auto next = accepted ? owner_->fenceManager->HitTest(point).fenceId : std::wstring{};
+        if (next == id && (id.empty() ||
+            (owner_->externalDropPoint.x == point.x && owner_->externalDropPoint.y == point.y))) return;
+        id = next;
+        owner_->externalDropPoint = point;
+        owner_->RequestRedraw();
     }
 
     DWORD ResolveEffect(DWORD allowed, POINT screenPoint) const {
@@ -533,6 +544,7 @@ bool DesktopOverlayWindow::Create(HINSTANCE hInst) {
     // reconciliation is cheap enough to run promptly, but is suspended during
     // direct manipulation so Shell COM never stalls a fence drag.
     SetTimer(hwnd, LOGICAL_ICON_SYNC_TIMER_ID, 750, nullptr);
+    SetTimer(hwnd, MAPPED_FOLDER_TIMER_ID, 175, nullptr);
     SetTimer(hwnd, CLOCK_TIMER_ID, 1000, nullptr);
     const std::wstring showEventName = AppCommand::ShowEventName();
     showRunningInstanceEvent = OpenEventW(
@@ -641,6 +653,7 @@ void DesktopOverlayWindow::Destroy() {
     KillTimer(hwnd, CARET_TIMER_ID);
     KillTimer(hwnd, ANIM_TIMER_ID);
     KillTimer(hwnd, LOGICAL_ICON_SYNC_TIMER_ID);
+    KillTimer(hwnd, MAPPED_FOLDER_TIMER_ID);
     KillTimer(hwnd, CLOCK_TIMER_ID);
     KillTimer(hwnd, CAPTURE_START_TIMER_ID);
     KillTimer(hwnd, DISPLAY_TOPOLOGY_TIMER_ID);
@@ -711,6 +724,8 @@ void DesktopOverlayWindow::EnsureDesktopViewEventHook() {
         return;
     }
 
+    if (watchedDesktopIconWindow && !IsWindow(watchedDesktopIconWindow))
+        desktopViewReplaced = true;
     RemoveDesktopViewEventHook();
     if (!listView || !IsWindow(listView) || !hwnd) return;
 
@@ -843,15 +858,7 @@ void DesktopOverlayWindow::ExecuteCommand(const std::wstring& command) {
         return;
     }
     if (command == AppCommand::AutoOrganize) {
-        if (!pendingFileMoves.empty()) {
-            MessageBoxW(hwnd, L"文件移动完成后即可一键整理。", L"DeskTodo", MB_OK);
-            return;
-        }
-        int moved = fenceManager->AutoOrganizeDesktop();
-        std::wstring msg = L"\u5df2\u6574\u7406 " + std::to_wstring(moved) + L" \u4e2a\u6587\u4ef6\u3002";
-        MessageBoxW(hwnd, msg.c_str(), L"DeskTodo \u4e00\u952e\u6574\u7406",
-                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-        RequestRedraw();
+        OrganizeDesktop(false);
         return;
     }
     if (command == AppCommand::ToggleVisibility) {
@@ -967,6 +974,8 @@ ResizeEdge DesktopOverlayWindow::HitTestResizeEdge(const Fence& fence, POINT pt)
     // title-bar movement path, but never expose resize handles.
     if (fence.locked || fence.kind == FenceKind::Game) return ResizeEdge::None;
     if (!PtInRect(&fence.rect, pt)) return ResizeEdge::None;
+    const RECT handle = FenceDragHandleBounds(fence);
+    if (PtInRect(&handle, pt)) return ResizeEdge::None;
 
     const RECT& r = fence.rect;
     const int edgeHot = GridLayoutService::RESIZE_EDGE_HOT;
@@ -994,7 +1003,64 @@ ResizeEdge DesktopOverlayWindow::HitTestResizeEdge(const Fence& fence, POINT pt)
     return edge;
 }
 
-void DesktopOverlayWindow::ShowFenceMenu(const std::wstring& fenceId, POINT pt) {
+void DesktopOverlayWindow::OrganizeDesktop(bool preview) {
+    std::vector<DesktopOrganizeGroup> groups;
+    if (!CanOrganize()) {
+        MessageBoxW(hwnd, L"请在文件移动和显示器布局更新完成后整理。", L"桌面整理", MB_OK);
+        return;
+    }
+    if (!fenceManager->PlanDesktopOrganization(groups)) {
+        MessageBoxW(hwnd, L"无法读取桌面文件夹。", L"桌面整理", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (groups.empty()) {
+        MessageBoxW(hwnd, L"桌面上没有待收纳的项目。", L"桌面整理", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const auto generation = topologyGeneration;
+    if (preview && !OrganizationDialog::Preview(hwnd, *fenceManager, groups)) return;
+    if (!CanOrganize() || generation != topologyGeneration) {
+        MessageBoxW(hwnd, L"桌面状态已变化，请重新预览。", L"桌面整理", MB_OK);
+        return;
+    }
+    size_t total = 0;
+    for (const auto& group : groups)
+        for (const auto& item : group.items) if (item.selected) ++total;
+    const int organized = fenceManager->ApplyDesktopOrganization(groups);
+    if (organized < 0) {
+        MessageBoxW(hwnd, L"无法保存布局，已取消收纳。", L"桌面整理", MB_ICONERROR);
+        return;
+    }
+    forceFullRedraw = true;
+    RequestRedraw();
+    const auto message = L"已收纳 " + std::to_wstring(organized) + L" / " + std::to_wstring(total) + L" 项。";
+    MessageBoxW(hwnd, message.c_str(), L"桌面整理", MB_OK | MB_ICONINFORMATION);
+}
+
+bool DesktopOverlayWindow::CanOrganize() const {
+    return pendingFileMoves.empty() && !displayTopologyDirty && !displayTopologyRefreshPending &&
+        interactionState == FenceInteractionState::None && IsWindowEnabled(hwnd);
+}
+
+void DesktopOverlayWindow::UndoOrganization() {
+    if (!CanOrganize()) return;
+    const auto count = fenceManager->LastOrganizationCount();
+    if (!count) {
+        MessageBoxW(hwnd, L"没有可撤销的收纳记录。", L"桌面整理", MB_OK);
+        return;
+    }
+    const auto generation = topologyGeneration;
+    auto prompt = L"将上次收纳的 " + std::to_wstring(count) + L" 项移出格子？离线屏幕上的项目会保留。";
+    if (MessageBoxW(hwnd, prompt.c_str(), L"撤销收纳", MB_YESNO | MB_DEFBUTTON2) != IDYES ||
+        !CanOrganize() || generation != topologyGeneration) return;
+    const int restored = fenceManager->UndoLastOrganization();
+    forceFullRedraw = true;
+    RequestRedraw();
+    auto result = L"已移出 " + std::to_wstring(restored) + L" / " + std::to_wstring(count) + L" 项。";
+    MessageBoxW(hwnd, result.c_str(), L"撤销收纳", MB_OK);
+}
+
+void DesktopOverlayWindow::ShowFenceMenu(std::wstring fenceId, POINT pt) {
     Fence* fence = fenceManager->GetFenceById(fenceId);
     if (!fence) return;
     const bool mappedFolder = fence->isMappedFolder;
@@ -1006,6 +1072,42 @@ void DesktopOverlayWindow::ShowFenceMenu(const std::wstring& fenceId, POINT pt) 
     AppendMenuW(menu, MF_STRING | (mappedFolder ? MF_GRAYED : 0), 2101, L"\u91cd\u547d\u540d\u683c\u5b50");
     AppendMenuW(menu, MF_STRING, 2102, fence->collapsed ? L"展开格子" : L"折叠格子");
     AppendMenuW(menu, MF_STRING, 2103, fence->locked ? L"解锁格子" : L"锁定格子");
+    HMENU snapMenu = CreatePopupMenu();
+    const wchar_t* modes[] = { L"留白吸附（5 个逻辑像素）", L"紧贴吸附", L"经典吸附（含中心线）", L"自由拖动" };
+    for (int i = 0; i < static_cast<int>(std::size(modes)); ++i)
+        AppendMenuW(snapMenu, MF_STRING, 2120 + i, modes[i]);
+    CheckMenuRadioItem(snapMenu, 2120, 2123, 2120 + static_cast<int>(fence->snapMode), MF_BYCOMMAND);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(snapMenu), L"拖动与吸附");
+    constexpr float opacities[] = {0.35f, 0.56f, 0.75f};
+    if (fence->kind == FenceKind::Standard) {
+        HMENU appearance = CreatePopupMenu();
+        const wchar_t* labels[] = {L"轻透 · 35%", L"标准 · 56%", L"浓郁 · 75%"};
+        for (int i = 0; i < static_cast<int>(std::size(labels)); ++i) {
+            AppendMenuW(appearance, MF_STRING, 2130 + i, labels[i]);
+            if (fence->opacity == opacities[i])
+                CheckMenuRadioItem(appearance, 2130, 2132, 2130 + i, MF_BYCOMMAND);
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(appearance), L"背景不透明度");
+        if (!mappedFolder) {
+            HMENU routing = CreatePopupMenu();
+            AppendMenuW(routing, MF_STRING, 2140, L"不按类型收纳");
+            UINT checked = 2140;
+            for (UINT i = 0; i < std::size(DesktopOrganizeCategories); ++i) {
+                AppendMenuW(routing, MF_STRING, 2141 + i, DesktopOrganizeCategories[i]);
+                if (fence->organizeCategory == DesktopOrganizeCategories[i]) checked = 2141 + i;
+            }
+            AppendMenuW(routing, MF_SEPARATOR, 0, nullptr);
+            for (UINT i = 0; i < std::size(DesktopOrganization::Subtypes); ++i) {
+                AppendMenuW(routing, MF_STRING, 2150 + i, DesktopOrganization::Subtypes[i]);
+                if (fence->organizeCategory == DesktopOrganization::Subtypes[i]) checked = 2150 + i;
+            }
+            CheckMenuRadioItem(routing, 2140, 2156, checked, MF_BYCOMMAND);
+            AppendMenuW(routing, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(routing, MF_STRING | (fence->organizeExtensions.empty() ? 0 : MF_CHECKED),
+                2160, L"按扩展名收纳…");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(routing), L"一键整理时接收");
+        }
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (!gameFence) {
         AppendMenuW(menu, MF_STRING, 2104, fence->viewMode == FenceViewMode::List ? L"\u5207\u6362\u4e3a\u56fe\u6807\u663e\u793a" : L"\u5207\u6362\u4e3a\u5217\u8868\u663e\u793a");
@@ -1034,7 +1136,31 @@ void DesktopOverlayWindow::ShowFenceMenu(const std::wstring& fenceId, POINT pt) 
     // A display event can arrive while TrackPopupMenu runs its nested message
     // loop. Do not execute a stale placement-changing command after that event.
     if (displayTopologyDirty) return;
+    if (selected == 2160) {
+        OrganizationDialog::EditExtensions(hwnd, *fenceManager, fenceId);
+        return;
+    }
+    if ((selected >= 2140 && selected <= 2140 + std::size(DesktopOrganizeCategories)) ||
+        (selected >= 2150 && selected < 2150 + std::size(DesktopOrganization::Subtypes))) {
+        const auto* category = selected >= 2150 ? DesktopOrganization::Subtypes[selected - 2150] :
+            selected == 2140 ? L"" : DesktopOrganizeCategories[selected - 2141];
+        if (!fenceManager->SetOrganizeCategory(fenceId, category))
+            MessageBoxW(hwnd, L"无法保存收纳规则。", L"桌面整理", MB_ICONERROR);
+        return;
+    }
     switch (selected) {
+    case 2120: case 2121: case 2122: case 2123:
+        if (auto* current = fenceManager->GetFenceById(fenceId)) {
+            current->snapMode = static_cast<FenceSnapMode>(selected - 2120);
+            fenceManager->SaveConfig();
+        }
+        break;
+    case 2130: case 2131: case 2132:
+        if (auto* current = fenceManager->GetFenceById(fenceId)) {
+            current->opacity = opacities[selected - 2130];
+            fenceManager->SaveConfig();
+        }
+        break;
     case 2101: if (!mappedFolder) EnterTextInputMode(TextInputMode::Rename, fenceId); break;
     case 2102: fenceManager->ToggleFenceCollapsed(fenceId); break;
     case 2103:
@@ -1787,6 +1913,13 @@ void DesktopOverlayWindow::Render() {
                                    && fences[i].id == dragContext.sourceFenceId);
             renderer.DrawFence(fences[i], isActive, isHovered || thisMoving, thisMoving,
                                thisDragSource, dragContext.sourceItemIndex, windowOrigin);
+            if (isDragging && dragContext.currentTarget.type == DropTargetType::Fence &&
+                fences[i].id == dragContext.currentTarget.fenceId)
+                renderer.DrawInsertionMarker(fences[i], dragContext.currentMouse, windowOrigin);
+            if (!externalDropFenceId.empty() && fences[i].id == externalDropFenceId) {
+                renderer.DrawDropTargetHighlight(fences[i], windowOrigin);
+                renderer.DrawInsertionMarker(fences[i], externalDropPoint, windowOrigin);
+            }
         }
     }
 
@@ -1800,7 +1933,7 @@ void DesktopOverlayWindow::Render() {
         }
     }
 
-    if (isMoving && !currentSnapLines.empty()) {
+    if ((isMoving || interactionState == FenceInteractionState::ResizingFence) && !currentSnapLines.empty()) {
         snapRenderer.DrawSnapLines(renderer.GetRenderTarget(), currentSnapLines, windowOrigin);
     }
 
@@ -1949,6 +2082,9 @@ void DesktopOverlayWindow::ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING, 3002, L"\u65b0\u5efa\u683c\u5b50");
     AppendMenuW(menu, MF_STRING, 3013, L"\u65b0\u5efa\u6e38\u620f\u5bb9\u5668");
     AppendMenuW(menu, MF_STRING, 3003, L"\u4e00\u952e\u6574\u7406\u684c\u9762");
+    AppendMenuW(menu, MF_STRING, 3014, L"预览收纳…");
+    AppendMenuW(menu, MF_STRING | (fenceManager->LastOrganizationCount() ? 0 : MF_GRAYED),
+        3015, L"撤销上次收纳");
     AppendMenuW(menu, MF_STRING, 3004, fenceManager->IsAllVisible() ? L"\u9690\u85cf\u6240\u6709\u683c\u5b50" : L"\u663e\u793a\u6240\u6709\u683c\u5b50");
     AppendMenuW(menu, MF_STRING, 3005, L"\u9501\u5b9a/\u89e3\u9501\u5168\u90e8\u683c\u5b50");
     AppendMenuW(menu, MF_STRING, 3010, L"\u622a\u56fe");
@@ -1996,17 +2132,12 @@ void DesktopOverlayWindow::UpdateMovingFence(POINT pt) {
 
     const auto* topology = interactionTopology.signature.empty()
         ? nullptr : &interactionTopology;
-    if (topology) {
-        MonitorService::ApplyFenceBounds(proposedRect, *topology);
-    } else {
-        MonitorService::ApplyFenceBounds(proposedRect);
-    }
 
     SnapResult snap = snapManager.ApplySnap(
         moveContext.fenceId,
         proposedRect,
         fenceManager->GetAllFencesRef(),
-        topology ? *topology : displayTopologySnapshot
+        topology ? *topology : displayTopologySnapshot, fence->snapMode
     );
 
     RECT finalRect = snap.snappedRect;
@@ -2020,7 +2151,7 @@ void DesktopOverlayWindow::UpdateMovingFence(POINT pt) {
     const LONG offsetY = finalRect.top - fence->rect.top;
     fence->rect = finalRect;
 
-    currentSnapLines = snap.lines;
+    currentSnapLines = EqualRect(&finalRect, &snap.snappedRect) ? std::move(snap.lines) : std::vector<SnapLine>{};
 
     // A pure fence move does not change its content geometry. Translating the
     // cached item rectangles is substantially cheaper than recomputing the
@@ -2146,6 +2277,7 @@ void DesktopOverlayWindow::StartResize(const std::wstring& fenceId, ResizeEdge e
     Fence* fence = fenceManager->GetFenceById(fenceId);
     if (!fence || fence->locked) return;
 
+    snapManager.Clear();
     resizeContext.active = true;
     resizeContext.fenceId = fenceId;
     resizeContext.startMouse = pt;
@@ -2188,7 +2320,15 @@ void DesktopOverlayWindow::UpdateResize(POINT pt) {
 
     const auto* topology = interactionTopology.signature.empty()
         ? nullptr : &interactionTopology;
+    const auto snap = snapManager.ApplySnap(fence->id, newRect,
+        fenceManager->GetAllFencesRef(), interactionTopology, fence->snapMode, resizeContext.edge);
+    newRect = snap.snappedRect;
+    if (HasResizeEdge(resizeContext.edge, ResizeEdge::Left))
+        newRect.left = (std::min)(newRect.left, newRect.right - GridLayoutService::MIN_FENCE_WIDTH);
+    if (HasResizeEdge(resizeContext.edge, ResizeEdge::Top))
+        newRect.top = (std::min)(newRect.top, newRect.bottom - GridLayoutService::MIN_FENCE_HEIGHT);
     fenceManager->ResizeFence(resizeContext.fenceId, newRect, topology);
+    currentSnapLines = EqualRect(&fence->rect, &snap.snappedRect) ? snap.lines : std::vector<SnapLine>{};
     RequestRedraw();
 }
 
@@ -2198,6 +2338,7 @@ void DesktopOverlayWindow::EndResize() {
         CancelResize();
         return;
     }
+    currentSnapLines.clear();
     const std::wstring resizedFenceId = resizeContext.fenceId;
     const auto placementTopology = interactionTopology;
     const auto* topology = placementTopology.signature.empty()
@@ -2214,6 +2355,7 @@ void DesktopOverlayWindow::EndResize() {
 }
 
 void DesktopOverlayWindow::CancelResize() {
+    currentSnapLines.clear();
     if (!resizeContext.active &&
         interactionState != FenceInteractionState::ResizingFence) return;
 
@@ -2893,8 +3035,12 @@ void DesktopOverlayWindow::ProcessFileMoves() {
         if (sameViewport &&
             move.topologyGeneration == topologyGeneration &&
             !displayTopologyRefreshPending) {
-            fenceManager->ReorderItemAtPoint(
-                move.targetFenceId, outcome.movedPath, move.dropPoint);
+            if (move.previousDropPath) {
+                fenceManager->InsertMappedDrop(move.targetFenceId, outcome.movedPath,
+                    move.dropPoint, *move.previousDropPath);
+            } else {
+                fenceManager->ReorderItemAtPoint(move.targetFenceId, outcome.movedPath, move.dropPoint);
+            }
             if (move.hasDesktopOrigin) fenceManager->SetItemDesktopOrigin(
                 move.targetFenceId, outcome.movedPath, move.desktopOrigin);
         }
@@ -2963,6 +3109,7 @@ void DesktopOverlayWindow::RefreshFenceAfterMove(const std::wstring& sourceFence
     if (!targetFenceId.empty() && targetFenceId != sourceFenceId) {
         fenceManager->RefreshFenceItems(targetFenceId);
     }
+    forceFullRedraw = true;
     RequestRedraw();
 }
 
@@ -3019,8 +3166,10 @@ bool DesktopOverlayWindow::HandleDroppedPaths(
 
     if (mappedFolder) {
         bool queued = false;
+        auto previous = std::make_shared<std::wstring>();
         for (const auto& sourcePath : paths) {
             PendingFileMove move;
+            move.previousDropPath = previous;
             move.request.sourcePath = sourcePath;
             move.request.targetDirectory = mappedFolderPath;
             move.targetFenceId = targetFenceId;
@@ -3034,7 +3183,16 @@ bool DesktopOverlayWindow::HandleDroppedPaths(
     }
 
     DesktopShellService::BeginNativeDesktopUpdate();
-    std::vector<std::wstring> addedNames;
+    std::vector<std::wstring> addedPaths;
+    const int insertion = GridLayoutService::GetItemInsertionIndex(
+        pt, targetFence->items, targetFence->viewMode);
+    std::vector<std::wstring> sources;
+    for (const auto& fence : fenceManager->GetAllFencesRef()) {
+        if (fence.isMappedFolder || fence.id == targetFenceId) continue;
+        if (std::any_of(paths.begin(), paths.end(), [&](const auto& path) {
+            return fenceManager->IsLogicalItem(fence.id, path);
+        })) sources.push_back(fence.id);
+    }
     int failedCount = 0;
     for (const auto& sourcePath : paths) {
         if (sourcePath.empty()) continue;
@@ -3048,27 +3206,31 @@ bool DesktopOverlayWindow::HandleDroppedPaths(
             DesktopShellService::GetPathPositionOnDesktop(
                 sourcePath, originalPosition);
         bool added = false;
-        std::wstring addedName = std::filesystem::path(sourcePath).filename().wstring();
         // A normal fence groups files without copying directory trees.
         added = fenceManager->AddLogicalItem(
             targetFenceId, sourcePath,
             fromDesktop ? originalPosition : POINT{ LONG_MIN, LONG_MIN }, true);
         if (added) {
-            addedNames.push_back(addedName);
+            addedPaths.push_back(sourcePath);
         } else {
             ++failedCount;
         }
     }
 
-    if (!addedNames.empty()) {
+    if (!addedPaths.empty()) {
+        for (const auto& source : sources) fenceManager->RefreshFenceItems(source, false);
+        fenceManager->RefreshFenceItems(targetFenceId, false);
+        fenceManager->InsertItemsAt(targetFenceId, addedPaths, insertion);
+        fenceManager->SaveConfig();
         DesktopShellService::ReconcileSuppressedDesktopPaths();
+        forceFullRedraw = true;
     }
     DesktopShellService::EndNativeDesktopUpdate();
 
     if (failedCount > 0) {
         const std::wstring message = targetKind == FenceKind::Game
             ? L"\u6e38\u620f\u5bb9\u5668\u53ea\u80fd\u6536\u7eb3\u4e00\u4e2a .lnk\u3001.url \u6216 .exe \u542f\u52a8\u9879\u3002"
-            : (L"本次拖入成功 " + std::to_wstring(addedNames.size()) +
+            : (L"本次拖入成功 " + std::to_wstring(addedPaths.size()) +
                L" 项，失败 " + std::to_wstring(failedCount) +
                (mappedFolder
                     ? L" 项。\n失败项可能被其他程序占用。"
@@ -3077,12 +3239,6 @@ bool DesktopOverlayWindow::HandleDroppedPaths(
                     MB_OK | MB_ICONWARNING | MB_TOPMOST);
     }
 
-    // Only the target changed. A full refresh can synchronously rescan every
-    // mapped/network folder and make a successful drop appear frozen.
-    fenceManager->RefreshFenceItems(
-        targetFenceId, false);
-    // 外部拖入的文件追加到末尾（顺序）
-    fenceManager->SaveConfig();
     targetFence = fenceManager->GetFenceById(targetFenceId);
     if (fenceManager->GetIconCache()) {
         if (targetFence) {
@@ -3090,7 +3246,7 @@ bool DesktopOverlayWindow::HandleDroppedPaths(
         }
     }
     RequestRedraw();
-    return !addedNames.empty();
+    return !addedPaths.empty();
 }
 
 void DesktopOverlayWindow::ShowItemContextMenu(POINT pt) {
@@ -3237,14 +3393,16 @@ DesktopOverlayWindow::CollectLogicalMemberPaths() const {
 void DesktopOverlayWindow::RestoreDesktopIconsAfterTopology(
     const MonitorService::DisplayTopologySnapshot& topology) {
     if (!desktopIconLayoutService || topology.signature.empty()) return;
-
+    desktopViewReplaced = false;
     desktopIconLayoutService->BeginTopologyRecovery(
         topology, CollectLogicalMemberPaths());
 }
 
 void DesktopOverlayWindow::SyncStableDesktopIconLayout(
     const MonitorService::DisplayTopologySnapshot& topology) {
-    if (!desktopIconLayoutService || displayTopologyDirty ||
+    if (!desktopIconLayoutService || displayTopologyDirty || displayTopologyRefreshPending ||
+        topologyFramePending || !topologyReady || !watchedDesktopIconWindow ||
+        !pendingFileMoves.empty() || !IsWindowEnabled(hwnd) ||
         nativeDesktopMouseDown || nativeDesktopCapturePending ||
         (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
         topology.signature.empty() ||
@@ -3252,9 +3410,10 @@ void DesktopOverlayWindow::SyncStableDesktopIconLayout(
         return;
     }
 
+    if (desktopViewReplaced) RestoreDesktopIconsAfterTopology(topology);
     const auto excludedPaths = CollectLogicalMemberPaths();
     if (desktopIconLayoutService->HasPendingTopologyRecovery()) {
-        desktopIconLayoutService->ProcessTopologyRecoveryBatch(6);
+        desktopIconLayoutService->ProcessTopologyRecoveryBatch(6, excludedPaths);
     }
     desktopIconLayoutService->CaptureStable(topology, excludedPaths);
 }
@@ -3411,16 +3570,13 @@ void DesktopOverlayWindow::RefreshDisplayTopology() {
             topologyReady = false;
             topologyFramePending = true;
             topologyFrameSerial = topologyRefreshSerial;
-            const bool fenceTopologyChanged =
-                fenceManager->ApplyDisplayTopology(topology);
-            if (fenceTopologyChanged) fenceManager->SaveConfig();
-            ++topologyGeneration;
+            // Rebuild the compositor only. Replaying old icon or fence anchors
+            // on a duplicate broadcast can undo a just-completed user drag.
             currentSnapLines.clear();
             displayTopologySnapshot = topology;
             displayRecoveryPending = false;
             displayTopologyDirty = false;
             displayTopologyRefreshPending = true;
-            RestoreDesktopIconsAfterTopology(topology);
             UpdateBlackHoleBackgroundSize();
             RequestRedraw();
             return;
@@ -3507,6 +3663,7 @@ void DesktopOverlayWindow::RefreshDisplayTopology() {
     currentSnapLines.clear();
     displayTopologySignature = topology.signature;
     displayTopologySnapshot = topology;
+    displayRecoveryPending = false;
     topologyCandidate = {};
     topologyCandidateSamples = 0;
     displayTopologyDirty = false;
@@ -3678,6 +3835,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             Fence* fence = hitFence;
             if (fence && !fence->locked) {
                 interactionState = FenceInteractionState::PressedTitleBar;
+                snapManager.Clear();
                 moveContext.active = true;
                 moveContext.hasMoved = false;
                 moveContext.fenceId = hit.fenceId;
@@ -3840,7 +3998,9 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_LBUTTONUP: {
-        if (displayTopologyDirty) {
+        if (displayTopologyDirty || (displayTopologyRefreshPending &&
+            interactionState != FenceInteractionState::None &&
+            MonitorService::CaptureTopology().signature != displayTopologySignature)) {
             CancelInteractionsForTopology();
             return 0;
         }
@@ -3853,6 +4013,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (interactionState == FenceInteractionState::ResizingFence) {
+            UpdateResize(pt);
             EndResize();
             return 0;
         }
@@ -3870,6 +4031,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         if (interactionState == FenceInteractionState::MovingFence ||
             interactionState == FenceInteractionState::PressedTitleBar) {
 
+            if (interactionState == FenceInteractionState::MovingFence) UpdateMovingFence(pt);
             bool shouldSave = moveContext.hasMoved;
             const std::wstring movedFenceId = moveContext.fenceId;
             const auto placementTopology = interactionTopology;
@@ -4006,7 +4168,23 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 SetTimer(
                     hwnd, DESKTOP_RECONCILE_TIMER_ID, 50, nullptr);
             }
+        } else if (wp == MAPPED_FOLDER_TIMER_ID) {
+            GUITHREADINFO gui{ sizeof(gui) };
+            if (CanOrganize() && !fileMoveCompletionActive &&
+                !(GetGUIThreadInfo(0, &gui) && (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE))) &&
+                fenceManager->PollMappedFolders()) {
+                HideTooltip();
+                CancelTooltipTimer();
+                forceFullRedraw = true;
+                RequestRedraw();
+            }
         } else if (wp == LOGICAL_ICON_SYNC_TIMER_ID) {
+            // A lost raw button-up (for example during device removal) must
+            // not permanently block topology recovery and queued file moves.
+            if (nativeDesktopMouseDown && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+                nativeDesktopMouseDown = false;
+                nativeDesktopMouseMoved = false;
+            }
             // Shell enumeration and icon snapshots can block briefly. Never
             // run them in the middle of a pointer-driven move/resize/drag.
             PlaceInDesktopLayer();
@@ -4147,7 +4325,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case DBT_CONFIGCHANGED:
         case DBT_DEVICEARRIVAL:
         case DBT_DEVICEREMOVECOMPLETE:
-            ScheduleDisplayTopologyRefresh(true);
+            ScheduleDisplayTopologyRefresh();
             break;
         default:
             break;
@@ -4187,6 +4365,12 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         ExecuteCommand(AppCommand::NewGameFence);
         return 0;
 
+    case WM_DESKTODO_UNDO_ORGANIZE:
+        UndoOrganization();
+        return 0;
+    case WM_DESKTODO_PREVIEW_ORGANIZE:
+        OrganizeDesktop(true);
+        return 0;
     case WM_DESKTODO_NEW_CLOCK_FENCE:
         ExecuteCommand(AppCommand::NewClockFence);
         return 0;
@@ -4217,6 +4401,8 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case 3002: ExecuteCommand(AppCommand::NewFence); break;
         case 3013: ExecuteCommand(AppCommand::NewGameFence); break;
         case 3003: ExecuteCommand(AppCommand::AutoOrganize); break;
+        case 3014: OrganizeDesktop(true); break;
+        case 3015: UndoOrganization(); break;
         case 3004: ExecuteCommand(AppCommand::ToggleVisibility); break;
         case 3005: ExecuteCommand(AppCommand::ToggleLock); break;
         case 3006: ExecuteCommand(AppCommand::Settings); break;

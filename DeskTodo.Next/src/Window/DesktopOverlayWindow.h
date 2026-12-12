@@ -98,6 +98,7 @@ private:
     struct PendingFileMove {
         AsyncFileMoveRequest request;
         std::shared_ptr<OleFileMoveCompletion> oleCompletion;
+        std::shared_ptr<std::wstring> previousDropPath;
         std::wstring sourceFenceId;
         std::wstring targetFenceId;
         POINT dropPoint{};
@@ -150,6 +151,7 @@ private:
     bool dropTargetRegistered = false;
     HWINEVENTHOOK desktopViewEventHook = nullptr;
     HWND watchedDesktopIconWindow = nullptr;
+    bool desktopViewReplaced = false;
     HANDLE showRunningInstanceEvent = nullptr;
 
     HDC memDC = nullptr;
@@ -186,6 +188,8 @@ private:
     GhostIcon ghostIcon;
 
     std::wstring currentDropFenceId;
+    std::wstring externalDropFenceId;
+    POINT externalDropPoint{};
 
     std::wstring tooltipFenceId;
     int tooltipItemIndex = -1;
@@ -227,7 +231,10 @@ private:
     bool CreateTrayIcon(HINSTANCE hInst);
     void DestroyTrayIcon();
     void ShowTrayMenu();
-    void ShowFenceMenu(const std::wstring& fenceId, POINT pt);
+    void ShowFenceMenu(std::wstring fenceId, POINT pt);
+    void OrganizeDesktop(bool preview);
+    bool CanOrganize() const;
+    void UndoOrganization();
     void DissolveFence(const std::wstring& fenceId);
     bool RequestExit();
     bool ReleaseAllManagedFilesToDesktop();

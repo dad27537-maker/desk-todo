@@ -10,6 +10,31 @@
 #include <winrt/base.h>
 
 int main(int argc, char** argv) {
+    if (argc>1 && std::string(argv[1])=="--offline-languages") {
+        using namespace TranslationService;
+        CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        struct Sample { const wchar_t* language; const wchar_t* sentence; };
+        const Sample samples[]={{L"en",L"The train leaves at 10:30."},{L"zh-Hans",L"火车在10:30出发。"},
+            {L"ja",L"列車は10:30に出発します。"},{L"ko",L"기차는 10:30에 출발합니다."},
+            {L"fr",L"Le train part à 10:30."},{L"de",L"Der Zug fährt um 10:30 ab."},
+            {L"es",L"El tren sale a las 10:30."}};
+        Settings settings; settings.provider=Provider::Offline;
+        std::atomic<bool> cancelled{false};
+        auto denyHttp=[](const Request&,std::string&,std::wstring&,const std::atomic<bool>&){return false;};
+        for (auto source:samples) for (auto target:samples) {
+            settings.source=source.language; settings.target=target.language;
+            if (settings.source==settings.target) continue;
+            Result result; std::wstring error;
+            if (!TranslateText(source.sentence,settings,result,error,cancelled,denyHttp) ||
+                result.translated.empty() || result.translated==source.sentence) {
+                std::cerr<<winrt::to_string(settings.source)<<" -> "<<winrt::to_string(settings.target)
+                         <<" failed: "<<winrt::to_string(error); return 1;
+            }
+            std::cout<<winrt::to_string(settings.source)<<" -> "<<winrt::to_string(settings.target)
+                     <<": "<<winrt::to_string(result.translated)<<std::endl;
+        }
+        return 0;
+    }
     if (argc>1 && std::string(argv[1])=="--google-regions") {
         CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         using namespace TranslationService;

@@ -259,30 +259,30 @@ std::vector<Fence> ConfigService::LoadFences() {
     return std::move(result.fences);
 }
 
-void ConfigService::SaveFences(const std::vector<Fence>& fences) {
+bool ConfigService::SaveFences(const std::vector<Fence>& fences) {
     std::lock_guard<std::mutex> lock(configIoMutex);
     std::wstring json = JsonSerialize(fences);
     if (json.empty() ||
         json.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
-        return;
+        return false;
     }
     const int jsonLength = static_cast<int>(json.size());
     int len = WideCharToMultiByte(CP_UTF8, 0, json.c_str(), jsonLength,
                                   nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return;
+    if (len <= 0) return false;
 
     std::string utf8((size_t)len, 0);
     if (WideCharToMultiByte(CP_UTF8, 0, json.c_str(), jsonLength,
                             utf8.data(), len, nullptr, nullptr) != len) {
-        return;
+        return false;
     }
 
     const std::wstring configPath = GetConfigPath();
     std::wstring temporaryPath;
-    if (!WriteDurableTemporaryFile(configPath, utf8, temporaryPath)) return;
+    if (!WriteDurableTemporaryFile(configPath, utf8, temporaryPath)) return false;
     if (!CommitTemporaryFile(temporaryPath, configPath)) {
         DeleteFileW(temporaryPath.c_str());
-        return;
+        return false;
     }
 
     // last-good is itself replaced atomically. If this secondary update is
@@ -292,11 +292,12 @@ void ConfigService::SaveFences(const std::vector<Fence>& fences) {
     std::wstring lastGoodTemporaryPath;
     if (!WriteDurableTemporaryFile(
             lastGoodPath, utf8, lastGoodTemporaryPath)) {
-        return;
+        return true;
     }
     if (!CommitTemporaryFile(lastGoodTemporaryPath, lastGoodPath)) {
         DeleteFileW(lastGoodTemporaryPath.c_str());
     }
+    return true;
 }
 
 bool ConfigService::BackupLayout(
