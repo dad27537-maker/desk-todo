@@ -24,6 +24,8 @@ enum class FenceKind {
     Clock
 };
 
+enum class FenceSnapMode { Spaced, Flush, Classic, Free };
+
 struct Fence {
     std::wstring id;
     std::wstring title;
@@ -33,6 +35,10 @@ struct Fence {
     bool locked = false;
     bool collapsed = false;
     bool sortByExtension = false;
+    FenceSnapMode snapMode = FenceSnapMode::Spaced;
+    std::wstring organizeCategory;
+    std::vector<std::wstring> organizeExtensions;
+    std::vector<std::wstring> lastOrganizedPaths;
     int expandedHeight = 240;
     int zOrder = 0;
 
@@ -79,6 +85,16 @@ struct Fence {
     mutable bool lockAnimActive = false;
     mutable bool lockAnimFromLocked = false; // 动画起始时的锁定状态
 };
+
+inline RECT FenceDragHandleBounds(const Fence& fence) {
+    if (fence.locked || fence.kind != FenceKind::Standard) return {};
+    const bool compact = fence.rect.right - fence.rect.left < 240;
+    const LONG left = fence.rect.left + (compact ? 30 : 64);
+    const LONG right = fence.rect.right - (compact ? 70 : 104);
+    if (right - left < 34) return {};
+    const LONG middle = left + (right - left) / 2;
+    return {middle - 17, fence.rect.top + 2, middle + 17, fence.rect.top + 12};
+}
 
 enum class FenceHitArea {
     None,

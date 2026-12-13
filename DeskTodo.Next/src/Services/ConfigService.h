@@ -29,7 +29,7 @@ public:
     // Compatibility wrapper. Callers that may create defaults should prefer
     // LoadFencesWithStatus so Missing is not confused with Corrupt/IoError.
     std::vector<Fence> LoadFences();
-    void SaveFences(const std::vector<Fence>& fences);
+    bool SaveFences(const std::vector<Fence>& fences);
     bool BackupLayout(const std::vector<Fence>& fences,
                       const std::vector<DesktopPositionRecord>& desktopItems,
                       const std::wstring& backupPath);

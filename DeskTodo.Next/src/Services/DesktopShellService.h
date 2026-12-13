@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 enum class ItemContextMenuResult {
@@ -23,7 +24,14 @@ public:
     // overlay's pointer-message loop.
     static bool TryRestorePathToDesktopPosition(
         const std::wstring& path, POINT physicalScreenPoint);
+    // Submit a complete layout in one Shell transaction so occupied cells in
+    // the previous layout cannot push an earlier restored icon to another row.
+    static bool TryRestoreDesktopPositions(
+        const std::vector<std::pair<std::wstring, POINT>>& positions);
     static bool GetPathPositionOnDesktop(const std::wstring& path, POINT& physicalScreenPoint);
+    static std::vector<std::wstring> GetSelectedDesktopPaths();
+    static bool ReadDesktopGrid(POINT& spacing, std::vector<POINT>& occupied);
+    static POINT SnapToCell(POINT point, POINT origin, POINT spacing);
     // Removes/restores only the desktop IShellView representation. The real
     // path and its attributes are never changed.
     static bool SetPathSuppressedOnDesktop(const std::wstring& path, bool suppressed);

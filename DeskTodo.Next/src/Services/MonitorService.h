@@ -65,6 +65,7 @@ bool CenterFenceInPrimaryWorkArea(RECT& fenceRect);
 void ApplyFenceBounds(RECT& rect);
 void ApplyFenceBounds(
     RECT& rect, const DisplayTopologySnapshot& topology);
+bool SpansWorkAreas(const RECT& rect, const DisplayTopologySnapshot& topology);
 
 DisplayTopologySnapshot CaptureTopology();
 std::wstring BuildTopologySignature(const DisplayTopologySnapshot& topology);

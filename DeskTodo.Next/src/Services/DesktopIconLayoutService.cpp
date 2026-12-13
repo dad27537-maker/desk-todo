@@ -154,7 +154,12 @@ const MonitorService::MonitorSnapshot* FindAnchorMonitor(
             topology, anchor.placement.monitorId)) {
         return exact;
     }
-    if (!anchor.hasMonitorSnapshot) return nullptr;
+    if (!anchor.hasMonitorSnapshot || topology.monitors.size() < 2) {
+        // A surviving panel can take the removed primary's exact geometry
+        // and primary flag. Geometry alone cannot distinguish that case from
+        // a changed device identity; never overwrite the offline anchor.
+        return nullptr;
+    }
 
     // Prefer an exact geometry/DPI match. It safely recovers the common case
     // where a dock changes the CCD device path but Windows restores the same
@@ -195,8 +200,24 @@ const MonitorService::MonitorSnapshot* FindAnchorMonitor(
 
 }
 
+bool DesktopIconLayoutService::ReadPosition(const std::wstring& path, POINT& point) const {
+    return positionReader_ ? positionReader_(path, point)
+        : DesktopShellService::GetPathPositionOnDesktop(path, point);
+}
+
+bool DesktopIconLayoutService::WritePosition(const std::wstring& path, POINT point) const {
+    return positionWriter_ ? positionWriter_(path, point)
+        : DesktopShellService::TryRestorePathToDesktopPosition(path, point);
+}
+
 bool DesktopIconLayoutService::Load() {
+    pendingLayoutChanges_.clear();
     anchors_.clear();
+    pendingRestoreTargets_.clear();
+    pendingRestoreCursor_ = 0;
+    pendingRestoreRounds_ = 0;
+    pendingRestoreBatchSubmitted_ = false;
+    unrestoredTargets_.clear();
     const auto statePath = StatePath();
     std::error_code existenceError;
     if (!std::filesystem::exists(statePath, existenceError)) {
@@ -327,9 +348,77 @@ bool DesktopIconLayoutService::Save() const {
     return WriteDurableFile(StatePath(), bytes);
 }
 
+bool DesktopIconLayoutService::PlanColumnSlots(RECT work, POINT spacing,
+    const std::vector<POINT>& occupied, const std::vector<RECT>& fences,
+    std::vector<std::pair<std::wstring, POINT>>& items) {
+    if (items.empty() || spacing.x < 16 || spacing.y < 16) return false;
+    // Explorer's first icon is inset from the work area, especially at 150% DPI.
+    auto origin = items.front().second;
+    origin.x = work.left + ((origin.x - work.left) % spacing.x + spacing.x) % spacing.x;
+    origin.y = work.top + ((origin.y - work.top) % spacing.y + spacing.y) % spacing.y;
+    std::vector<POINT> reserved;
+    for (const auto& p : occupied) {
+        if (std::none_of(items.begin(), items.end(), [&](const auto& item) {
+            return item.second.x == p.x && item.second.y == p.y;
+        })) reserved.push_back(p); // Includes This PC, Recycle Bin and other Shell-only items.
+    }
+    auto sorted = items;
+    std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+        return a.second.x == b.second.x ? a.second.y < b.second.y : a.second.x < b.second.x;
+    });
+    size_t index = 0;
+    for (LONG x = origin.x; x + spacing.x * 3 / 4 <= work.right; x += spacing.x) {
+        for (LONG y = origin.y; y + spacing.y * 3 / 4 <= work.bottom; y += spacing.y) {
+            if (std::any_of(reserved.begin(), reserved.end(), [&](POINT p) {
+                return std::abs(p.x - x) < spacing.x * 3 / 4 && std::abs(p.y - y) < spacing.y * 3 / 4;
+            })) continue;
+            RECT cell{x - spacing.x / 6, y, x + spacing.x * 5 / 6, y + spacing.y};
+            if (std::any_of(fences.begin(), fences.end(), [&](const RECT& r) {
+                RECT intersection{};
+                return IntersectRect(&intersection, &cell, &r);
+            })) continue;
+            sorted[index++].second = {x, y};
+            if (index == sorted.size()) { items.swap(sorted); return true; }
+        }
+    }
+    return false;
+}
+
+bool DesktopIconLayoutService::Compact(const MonitorService::DisplayTopologySnapshot& topology,
+    const std::vector<std::wstring>& excludedPaths, const std::vector<RECT>& fences) {
+    POINT spacing{};
+    std::vector<POINT> occupied;
+    if (!DesktopShellService::ReadDesktopGrid(spacing, occupied)) return false;
+    auto excluded = BuildPathSet(excludedPaths);
+    std::vector<std::pair<std::wstring, POINT>> plan;
+    for (const auto& monitor : topology.monitors) {
+        std::vector<std::pair<std::wstring, POINT>> items;
+        for (const auto& anchor : anchors_) {
+            if (FindAnchorMonitor(anchor, topology) != &monitor || excluded.count(PathKey(anchor.path)) ||
+                DesktopShellService::IsPathSuppressedOnDesktop(anchor.path)) continue;
+            POINT current{};
+            if (ReadPosition(anchor.path, current) && PtInRect(&monitor.monitorRect, current))
+                items.emplace_back(anchor.path, current);
+        }
+        if (items.empty()) continue;
+        if (!PlanColumnSlots(monitor.workArea, spacing, occupied, fences, items)) return false;
+        plan.insert(plan.end(), items.begin(), items.end());
+    }
+    if (plan.empty() || MonitorService::CaptureTopology().signature != topology.signature) return false;
+    auto old = unrestoredTargets_;
+    unrestoredTargets_.clear();
+    if (!UpdateFromPositions(topology, plan, excludedPaths)) {
+        unrestoredTargets_ = std::move(old);
+        return false;
+    }
+    BeginTopologyRecovery(topology, excludedPaths);
+    ProcessTopologyRecoveryBatch(6, excludedPaths);
+    return true;
+}
+
 bool DesktopIconLayoutService::CaptureStable(
     const MonitorService::DisplayTopologySnapshot& topology,
-    const std::vector<std::wstring>& excludedPaths) {
+    const std::vector<std::wstring>& excludedPaths, bool explicitLayout) {
     std::vector<DesktopItem> userItems;
     std::vector<DesktopItem> publicItems;
     const std::wstring userDesktop = GetUserDesktopPath();
@@ -350,8 +439,7 @@ bool DesktopIconLayoutService::CaptureStable(
             }
             ++eligibleCount;
             POINT position{};
-            if (DesktopShellService::GetPathPositionOnDesktop(
-                    item.fullPath, position)) {
+            if (ReadPosition(item.fullPath, position)) {
                 positions.emplace_back(item.fullPath, position);
             }
         }
@@ -361,7 +449,56 @@ bool DesktopIconLayoutService::CaptureStable(
 
     // If Explorer discovery failed, keep the last good snapshot instead of
     // treating every file as newly unpositioned.
-    if (eligibleCount > 0 && positions.empty()) return false;
+    if (eligibleCount > 0 && positions.empty()) {
+        pendingLayoutChanges_.clear();
+        return false;
+    }
+    // Explorer sometimes publishes a temporary auto-arranged layout while
+    // rebuilding the desktop. Confirm large passive changes twice. Explicit
+    // user drops use RecordUserPlacement and bypass this delay.
+    if (explicitLayout) {
+        // A user-requested backup restore supersedes stale retries. Only
+        // update positions Explorer exposed, keeping offline anchors intact.
+        pendingRestoreTargets_.clear();
+        pendingLayoutChanges_.clear();
+        unrestoredTargets_.clear();
+        return UpdateFromPositions(topology, positions, excludedPaths);
+    }
+    if (positions.size() >= 3 && anchors_.size() >= 3) {
+        std::unordered_map<std::wstring, POINT> observed, changed;
+        for (const auto& entry : positions) observed.emplace(PathKey(entry.first), entry.second);
+        size_t comparable = 0;
+        for (const auto& anchor : anchors_) {
+            const auto key = PathKey(anchor.path);
+            const auto it = observed.find(key);
+            POINT expected{};
+            if (it == observed.end() || unrestoredTargets_.count(key) ||
+                !ResolveOnlinePoint(anchor, topology, expected)) continue;
+            ++comparable;
+            if (std::abs(expected.x - it->second.x) > 1 || std::abs(expected.y - it->second.y) > 1)
+                changed.emplace(key, it->second);
+        }
+        if (changed.size() >= 3 && changed.size() * 2 >= comparable) {
+            const bool confirmed = pendingLayoutChanges_.size() == changed.size() &&
+                std::all_of(changed.begin(), changed.end(), [&](const auto& entry) {
+                    auto it = pendingLayoutChanges_.find(entry.first);
+                    return it != pendingLayoutChanges_.end() && it->second.x == entry.second.x &&
+                        it->second.y == entry.second.y;
+                });
+            if (!confirmed) {
+                pendingLayoutChanges_ = std::move(changed);
+                return true;
+            }
+            // A projected layout can persist indefinitely. Re-reading it twice
+            // confirms the displacement, not a user drag. Explicit placements
+            // have already replaced their own anchors in RecordUserPlacement.
+            if (!HasPendingTopologyRecovery()) {
+                return BeginTopologyRecovery(topology, excludedPaths);
+            }
+            return true;
+        }
+    }
+    pendingLayoutChanges_.clear();
     return UpdateFromPositions(topology, positions, excludedPaths);
 }
 
@@ -372,11 +509,22 @@ bool DesktopIconLayoutService::UpdateFromPositions(
     const auto previousAnchors = anchors_;
     const auto excluded = BuildPathSet(excludedPaths);
     bool changed = false;
+    std::unordered_map<std::wstring, size_t> byPath;
+    for (size_t i = 0; i < anchors_.size(); ++i) byPath.emplace(PathKey(anchors_[i].path), i);
 
     for (const auto& position : positions) {
-        if (position.first.empty() ||
-            excluded.find(PathKey(position.first)) != excluded.end()) {
-            continue;
+        if (position.first.empty()) continue;
+        const std::wstring key = PathKey(position.first);
+        if (excluded.count(key)) continue;
+        const auto unrestored = unrestoredTargets_.find(key);
+        if (unrestored != unrestoredTargets_.end()) {
+            if (std::abs(position.second.x - unrestored->second.x) > 1 ||
+                std::abs(position.second.y - unrestored->second.y) > 1) {
+                // A failed bounded recovery must not turn Explorer's
+                // temporary projection into the next last-known-good anchor.
+                continue;
+            }
+            unrestoredTargets_.erase(unrestored);
         }
         const auto* monitor = MonitorService::FindMonitorForPoint(
             topology, position.second);
@@ -385,12 +533,8 @@ bool DesktopIconLayoutService::UpdateFromPositions(
             position.second, *monitor);
         if (!placement.valid) continue;
 
-        const std::wstring key = PathKey(position.first);
-        auto existing = std::find_if(
-            anchors_.begin(), anchors_.end(),
-            [&](const DesktopIconAnchor& anchor) {
-                return PathKey(anchor.path) == key;
-            });
+        auto match = byPath.find(key);
+        auto existing = match == byPath.end() ? anchors_.end() : anchors_.begin() + match->second;
         if (existing != anchors_.end() &&
             existing->placement.valid &&
             !FindAnchorMonitor(*existing, topology)) {
@@ -405,6 +549,7 @@ bool DesktopIconLayoutService::UpdateFromPositions(
             anchor.path = NormalizePathIdentity(position.first);
             anchor.placement = placement;
             CaptureMonitorSnapshot(anchor, *monitor);
+            byPath.emplace(key, anchors_.size());
             anchors_.push_back(std::move(anchor));
             changed = true;
         } else {
@@ -429,8 +574,10 @@ bool DesktopIconLayoutService::UpdateFromPositions(
                 if (excluded.find(PathKey(anchor.path)) != excluded.end()) {
                     return false;
                 }
+                // A disconnected desktop root or a sharing/access error is
+                // not evidence that the anchored file was deleted.
                 return GetFileAttributesW(anchor.path.c_str()) ==
-                    INVALID_FILE_ATTRIBUTES;
+                    INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
             }),
         anchors_.end());
     changed = changed || anchors_.size() != oldSize;
@@ -486,9 +633,12 @@ int DesktopIconLayoutService::RestoreOnline(
 bool DesktopIconLayoutService::BeginTopologyRecovery(
     const MonitorService::DisplayTopologySnapshot& topology,
     const std::vector<std::wstring>& excludedPaths) {
+    pendingLayoutChanges_.clear();
     pendingRestoreTargets_.clear();
     pendingRestoreCursor_ = 0;
     pendingRestoreRounds_ = 0;
+    pendingRestoreBatchSubmitted_ = false;
+    unrestoredTargets_.clear();
 
     const auto excluded = BuildPathSet(excludedPaths);
     std::vector<std::wstring> offlinePaths;
@@ -526,6 +676,7 @@ bool DesktopIconLayoutService::BeginTopologyRecovery(
         target.path = anchor.path;
         target.point = MonitorService::MaterializePoint96(
             anchor.placement, *monitor);
+        unrestoredTargets_.insert_or_assign(PathKey(target.path), target.point);
         pendingRestoreTargets_.push_back(std::move(target));
     }
 
@@ -545,14 +696,81 @@ bool DesktopIconLayoutService::BeginTopologyRecovery(
     return visibilityReady && saved;
 }
 
+bool DesktopIconLayoutService::RecordUserPlacement(
+    const MonitorService::DisplayTopologySnapshot& topology,
+    const std::wstring& path, POINT physicalPoint) {
+    if (topology.signature.empty() || path.empty()) return false;
+    const auto* monitor = MonitorService::FindMonitorForPoint(topology, physicalPoint);
+    if (!monitor || !IsDesktopFilesystemPath(path) ||
+        GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const auto previousAnchors = anchors_;
+    const auto key = PathKey(path);
+    auto anchor = std::find_if(anchors_.begin(), anchors_.end(),
+        [&](const DesktopIconAnchor& existing) { return PathKey(existing.path) == key; });
+    if (anchor == anchors_.end()) {
+        anchors_.push_back({});
+        anchor = anchors_.end() - 1;
+    }
+    anchor->path = NormalizePathIdentity(path);
+    anchor->placement = MonitorService::CapturePoint96(physicalPoint, *monitor);
+    CaptureMonitorSnapshot(*anchor, *monitor);
+    if (!Save()) {
+        anchors_ = previousAnchors;
+        return false;
+    }
+    unrestoredTargets_.erase(key);
+    pendingLayoutChanges_.clear();
+    for (auto& target : pendingRestoreTargets_) {
+        if (PathKey(target.path) == key) target.completed = true;
+    }
+    return true;
+}
+
 size_t DesktopIconLayoutService::ProcessTopologyRecoveryBatch(
-    size_t maximumItems) {
+    size_t maximumItems, const std::vector<std::wstring>& excludedPaths) {
     if (maximumItems == 0 || pendingRestoreTargets_.empty()) return 0;
+
+    // Membership can change after BeginTopologyRecovery, between timer ticks.
+    if (!excludedPaths.empty()) {
+        const auto excluded = BuildPathSet(excludedPaths);
+        for (auto& target : pendingRestoreTargets_) {
+            if (target.completed) continue;
+            const auto key = PathKey(target.path);
+            if (excluded.count(key)) {
+                target.completed = true;
+                unrestoredTargets_.erase(key);
+            }
+        }
+    }
+    const bool useBatch = positionBatchWriter_ || !positionWriter_;
+    if (useBatch && !pendingRestoreBatchSubmitted_) {
+        std::vector<std::pair<std::wstring, POINT>> positions;
+        for (const auto& target : pendingRestoreTargets_) {
+            if (!target.completed && IsDesktopFilesystemPath(target.path) &&
+                GetFileAttributesW(target.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                positions.emplace_back(target.path, target.point);
+            }
+        }
+        const bool alreadyPlaced = std::all_of(positions.begin(), positions.end(), [&](const auto& entry) {
+            POINT current{};
+            return ReadPosition(entry.first, current) &&
+                std::abs(current.x - entry.second.x) <= 1 && std::abs(current.y - entry.second.y) <= 1;
+        });
+        if (!alreadyPlaced) {
+            if (positionBatchWriter_) positionBatchWriter_(positions);
+            else DesktopShellService::TryRestoreDesktopPositions(positions);
+        }
+        pendingRestoreBatchSubmitted_ = true;
+        // Give Explorer a message-loop turn before verifying the layout.
+        // Verification remains bounded by maximumItems on subsequent ticks.
+        return pendingRestoreTargets_.size();
+    }
 
     size_t processed = 0;
     while (processed < maximumItems &&
            pendingRestoreCursor_ < pendingRestoreTargets_.size()) {
-        const auto& target = pendingRestoreTargets_[pendingRestoreCursor_++];
+        auto& target = pendingRestoreTargets_[pendingRestoreCursor_++];
+        if (target.completed) continue;
         ++processed;
         if (GetFileAttributesW(target.path.c_str()) ==
                 INVALID_FILE_ATTRIBUTES ||
@@ -562,20 +780,27 @@ size_t DesktopIconLayoutService::ProcessTopologyRecoveryBatch(
 
         POINT current{};
         const bool alreadyPlaced =
-            DesktopShellService::GetPathPositionOnDesktop(
-                target.path, current) &&
+            ReadPosition(target.path, current) &&
             std::abs(current.x - target.point.x) <= 1 &&
             std::abs(current.y - target.point.y) <= 1;
-        if (!alreadyPlaced) {
-            DesktopShellService::TryRestorePathToDesktopPosition(
-                target.path, target.point);
+        const bool restored = alreadyPlaced ||
+            (!useBatch && WritePosition(target.path, target.point));
+        if (restored) {
+            target.completed = true;
+            unrestoredTargets_.erase(PathKey(target.path));
+        } else {
+            unrestoredTargets_.insert_or_assign(PathKey(target.path), target.point);
         }
     }
 
     if (pendingRestoreCursor_ >= pendingRestoreTargets_.size()) {
         --pendingRestoreRounds_;
-        if (pendingRestoreRounds_ > 0) {
+        const bool unfinished = std::any_of(
+            pendingRestoreTargets_.begin(), pendingRestoreTargets_.end(),
+            [](const PendingRestoreTarget& target) { return !target.completed; });
+        if (pendingRestoreRounds_ > 0 && unfinished) {
             pendingRestoreCursor_ = 0;
+            pendingRestoreBatchSubmitted_ = false;
         } else {
             pendingRestoreTargets_.clear();
             pendingRestoreCursor_ = 0;

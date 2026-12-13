@@ -1,0 +1,11 @@
+DeskBox
+Copyright © 2026 Tianyu Zhu (朱天雨). All rights reserved.
+https://github.com/Tianyu199509/DeskBox/tree/56e2509a4ad630f92ae33b28c2118941d686e696
+SPDX-License-Identifier: GPL-3.0-only
+
+Modified for DeskTodo.Next on 2026-12-12. The C++ desktop organization
+implementation adapts DeskBox's DesktopOrganizationClassifier, scanner
+exclusions, DesktopOrganizationPlacementPlanner, WidgetSnapCalculator,
+rule priorities and preview workflow to native Win32 controls,
+logical file membership and monitor-relative desktop origins.
+See LICENSE for the upstream GNU General Public License version 3.
