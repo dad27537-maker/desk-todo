@@ -3,12 +3,19 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <ShlObj.h>
+#include <wrl/client.h>
+#include <thread>
+#include <atomic>
 
 #include <cstring>
 #include <cstdint>
 #include <iostream>
+#include <algorithm>
+#include <functional>
+#include <vector>
 
 #include "Services/DesktopShellService.h"
+#include <filesystem>
 #include "Services/DesktopPathService.h"
 #include "Services/ShellIntegrationService.h"
 
@@ -135,8 +142,320 @@ HWND FindDeskTodoOverlay() {
 
 }
 
+// Opt-in interactive regression. Only files created by this process are
+// moved or removed. Additional paths are read-only visibility sentinels.
+static int VerifyFenceDrop(int argc, wchar_t** argv) {
+    struct TempIcons {
+        std::vector<HANDLE> handles;
+        std::vector<std::wstring> paths;
+        ~TempIcons() {
+            for (size_t i = 0; i < handles.size(); ++i) {
+                DesktopShellService::ForgetPathSuppression(paths[i]);
+                FILE_DISPOSITION_INFO info{TRUE};
+                HANDLE cleanup = ReOpenFile(handles[i], DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+                if (!SetFileInformationByHandle(cleanup, FileDispositionInfo, &info, sizeof(info)))
+                    std::wcerr << L"cleanup failed: " << paths[i] << L"\n";
+                if (cleanup != INVALID_HANDLE_VALUE) CloseHandle(cleanup);
+                CloseHandle(handles[i]);
+            }
+        }
+    } icons;
+    const auto root = GetUserDesktopPath();
+    if (root.empty()) return 2;
+    for (int i = 0; i < 5; ++i) {
+        auto path = root + L"\\DeskTodo-test-" + std::to_wstring(GetCurrentProcessId()) +
+                    L"-" + std::to_wstring(i) + L".txt";
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return 3;
+        icons.handles.push_back(file);
+        icons.paths.push_back(path);
+        // Wait for Explorer's real filesystem notification. A second
+        // artificial CREATE could arrive after we have hidden this file.
+    }
+    POINT target{};
+    for (const auto& path : icons.paths) {
+        bool found = false;
+        for (int retry = 0; retry < 60 && !found; ++retry) {
+            found = DesktopShellService::GetPathPositionOnDesktop(path, target);
+            if (!found) Sleep(50);
+        }
+        if (!found) {
+            std::wcout << L"missing before test " << DesktopShellService::DiagnoseDesktopView(path) << L"\n";
+            return 4;
+        }
+    }
+    // Start with an established desktop item, independently of the file
+    // creation race and any pending layout work on the active desktop.
+    Sleep(750);
+    std::wcout << DesktopShellService::DiagnoseDesktopView(icons.paths.back()) << L"\n";
+    for (const auto& path : icons.paths)
+        if (!DesktopShellService::SetPathSuppressedOnDesktop(path, true)) return 5;
+    int samples = 0, exposed = 0, parked = 0, missing = 0, otherExposed = 0, drops = 0;
+    auto sample = [&](int duration) {
+        const auto until = GetTickCount64() + duration;
+        do {
+            for (size_t i = 0; i + 1 < icons.paths.size(); ++i) {
+                POINT point{};
+                ++samples;
+                if (!DesktopShellService::GetPathPositionOnDesktop(icons.paths[i], point)) ++missing;
+                else if (MonitorFromPoint(point, MONITOR_DEFAULTTONULL)) ++exposed;
+                else ++parked;
+            }
+            for (int i = 2; i < argc; ++i) {
+                POINT point{};
+                if (DesktopShellService::GetPathPositionOnDesktop(argv[i], point) &&
+                    MonitorFromPoint(point, MONITOR_DEFAULTTONULL)) ++otherExposed;
+            }
+            Sleep(5);
+        } while (GetTickCount64() < until);
+    };
+    // Match the app's post-group reconciliation before measuring drops.
+    Sleep(50);
+    DesktopShellService::ReconcileSuppressedDesktopPaths();
+    sample(400);
+    std::wcout << L"pre-drop samples=" << samples << L" exposed=" << exposed
+               << L" other-exposed=" << otherExposed << L"\n";
+    std::wcout << L"before " << DesktopShellService::DiagnoseDesktopView(icons.paths.front()) << L"\n";
+    for (int round = 0; round < 6; ++round) {
+        const auto& path = icons.paths.back();
+        DesktopShellService::SetPathSuppressedOnDesktop(path, false);
+        const bool positioned = DesktopShellService::PositionPathOnDesktop(path, target);
+        sample(250);
+        POINT actual{};
+        if (positioned && DesktopShellService::GetPathPositionOnDesktop(path, actual) &&
+            MonitorFromPoint(actual, MONITOR_DEFAULTTONULL)) ++drops;
+        if (round < 5) DesktopShellService::SetPathSuppressedOnDesktop(path, true);
+    }
+    sample(650);
+    std::wcout << L"drops=" << drops << L" samples=" << samples << L" parked=" << parked
+               << L" absent=" << missing << L" exposed=" << exposed
+               << L" other-exposed=" << otherExposed << L"\n";
+    return drops == 6 && !exposed && !otherExposed ? 0 : 6;
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // --ole-temporary <unique empty Desktop file> <widget PID> <x> <y> <mapped folder>
+    // --ole-hover uses the same fixture but always cancels after repeated drag-over.
+    const bool hover = argc == 7 && wcscmp(argv[1], L"--ole-hover") == 0;
+    const bool oleProbe = hover || (argc == 7 && wcscmp(argv[1], L"--ole-temporary") == 0);
+    if (oleProbe || (argc == 6 && wcscmp(argv[1], L"--drag-temporary") == 0)) {
+        namespace fs = std::filesystem;
+        const fs::path temp(argv[2]);
+        const auto pid = static_cast<DWORD>(_wtoi(argv[3]));
+        const POINT dest{_wtoi(argv[4]), _wtoi(argv[5])};
+        if (temp.parent_path() != fs::path(GetUserDesktopPath()) ||
+            temp.filename().wstring().rfind(L"DeskTodo-QA-", 0) != 0 || temp.extension() != L".txt" ||
+            !fs::is_regular_file(temp) || fs::file_size(temp) != 0 || !pid) return 41;
+        if (FAILED(OleInitialize(nullptr))) return 42;
+        struct Scope { ~Scope() { OleUninitialize(); } } scope;
+        auto onTarget = [&] {
+            DWORD owner{};
+            GetWindowThreadProcessId(WindowFromPhysicalPoint(dest), &owner);
+            return owner == pid;
+        };
+        POINT icon{}, original{};
+        if (!GetPhysicalCursorPos(&original) || !onTarget() ||
+            !DesktopShellService::GetPathPositionOnDesktop(temp.wstring(), icon)) return 43;
+        icon.x += 26; icon.y += 26;
+        if (!DesktopShellService::IsPointOnDesktop(icon)) return 44;
+        for (int key : {VK_LBUTTON, VK_RBUTTON, VK_SHIFT, VK_MENU, VK_CONTROL, VK_LWIN, VK_RWIN})
+            if (GetAsyncKeyState(key) & 0x8000) return 45;
+        struct Cursor { POINT saved; ~Cursor() { SetPhysicalCursorPosition(saved); } } cursor{original};
+        if (oleProbe) {
+            // Exercise the actual OLE drop target independently of Explorer
+            // selection. The only possible payload is the checked empty file.
+            const fs::path mapped(argv[6]);
+            const fs::path destination = mapped / temp.filename();
+            if (!mapped.is_absolute() || !fs::is_directory(mapped) || fs::exists(destination)) return 48;
+            Microsoft::WRL::ComPtr<IShellItem> shellItem;
+            Microsoft::WRL::ComPtr<IDataObject> data;
+            if (FAILED(SHCreateItemFromParsingName(temp.c_str(), nullptr, IID_PPV_ARGS(&shellItem))) ||
+                FAILED(shellItem->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)))) return 48;
+            SetPhysicalCursorPosition(dest);
+            if (!onTarget()) return 49;
+            class TempDrop final : public IDropSource {
+                ULONG refs = 1;
+                const DWORD owner;
+                const POINT point;
+                const ULONGLONG start = GetTickCount64();
+                DWORD feedback = DROPEFFECT_NONE;
+            public:
+                const bool cancelOnly;
+                int feedbackCount = 0;
+                std::atomic<bool> cancel{false};
+                TempDrop(DWORD pid, POINT pt, bool cancel) : owner(pid), point(pt), cancelOnly(cancel) {}
+                HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+                    if (!out) return E_POINTER;
+                    *out = nullptr;
+                    if (iid != IID_IUnknown && iid != IID_IDropSource) return E_NOINTERFACE;
+                    *out = static_cast<IDropSource*>(this);
+                    AddRef();
+                    return S_OK;
+                }
+                ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+                ULONG STDMETHODCALLTYPE Release() override {
+                    auto n = --refs;
+                    if (!n) delete this;
+                    return n;
+                }
+                HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL esc, DWORD keys) override {
+                    POINT cursor{};
+                    DWORD actual{};
+                    GetWindowThreadProcessId(WindowFromPhysicalPoint(point), &actual);
+                    const auto elapsed = GetTickCount64() - start;
+                    if (esc || keys || actual != owner ||
+                        !GetPhysicalCursorPos(&cursor) || abs(cursor.x - point.x) > (cancelOnly ? 7 : 2) ||
+                        abs(cursor.y - point.y) > 2) return DRAGDROP_S_CANCEL;
+                    if (cancelOnly) return cancel.load() ? DRAGDROP_S_CANCEL : S_OK;
+                    if (elapsed > 3500) return DRAGDROP_S_CANCEL;
+                    return elapsed > 300 && (feedback & DROPEFFECT_MOVE) ? DRAGDROP_S_DROP : S_OK;
+                }
+                HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD effect) override {
+                    if (effect != DROPEFFECT_NONE) ++feedbackCount;
+                    feedback = effect;
+                    return DRAGDROP_S_USEDEFAULTCURSORS;
+                }
+            };
+            Microsoft::WRL::ComPtr<IDropSource> source;
+            auto* session = new TempDrop(pid, dest, hover);
+            source.Attach(session);
+            // OLE checks QueryContinueDrag on button transitions. Only
+            // notify this probe's own capture window, never another app.
+            const DWORD thread = GetCurrentThreadId();
+            std::atomic<bool> done{false};
+            std::thread release([&] {
+                if (hover) {
+                    POINT last = dest;
+                    for (int i = 1; i <= 120 && !done; ++i) {
+                        Sleep(8);
+                        POINT cursor{};
+                        POINT next{dest.x - (i % 2) * 5, dest.y};
+                        DWORD actual{};
+                        GetWindowThreadProcessId(WindowFromPhysicalPoint(next), &actual);
+                        if (done || actual != pid || !GetPhysicalCursorPos(&cursor) ||
+                            abs(cursor.x - last.x) > 2 || abs(cursor.y - last.y) > 2 ||
+                            !SetPhysicalCursorPos(next.x, next.y)) break;
+                        last = next;
+                        GUITHREADINFO capture{sizeof(capture)};
+                        if (GetGUIThreadInfo(thread, &capture) && capture.hwndCapture &&
+                            GetWindowThreadProcessId(capture.hwndCapture, nullptr) == thread) {
+                            POINT client = next;
+                            ScreenToClient(capture.hwndCapture, &client);
+                            PostMessageW(capture.hwndCapture, WM_MOUSEMOVE, 0, MAKELPARAM(client.x, client.y));
+                        }
+                    }
+                    session->cancel = true;
+                }
+                for (int i = 0; i < 50 && !done; ++i) {
+                    Sleep(100);
+                    if (i < 5 || done) continue;
+                    GUITHREADINFO info{sizeof(info)};
+                    if (GetGUIThreadInfo(thread, &info) && info.hwndCapture &&
+                        GetWindowThreadProcessId(info.hwndCapture, nullptr) == thread) {
+                        POINT local = dest;
+                        ScreenToClient(info.hwndCapture, &local);
+                        PostMessageW(info.hwndCapture, WM_LBUTTONUP, 0, MAKELPARAM(local.x, local.y));
+                    }
+                }
+                if (!done) PostThreadMessageW(thread, WM_QUIT, 0, 0);
+            });
+            DWORD effect{};
+            const HRESULT hr = DoDragDrop(data.Get(), source.Get(), DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
+            done = true;
+            release.join();
+            std::wcout << L"OLE result=" << hr << L" effect=" << effect << std::endl;
+            if (hover) {
+                std::wcout << L"feedback=" << session->feedbackCount << std::endl;
+                return hr == DRAGDROP_S_CANCEL && session->feedbackCount >= 10 &&
+                    fs::exists(temp) && !fs::exists(destination) ? 0 : 53;
+            }
+            // DeskBox owns the asynchronous transfer. Its COPY completion
+            // explicitly prevents a second deletion by the drag source.
+            if (hr != DRAGDROP_S_DROP || !(effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE))) return 51;
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                std::error_code ec;
+                if (!fs::exists(temp, ec) && !ec && fs::is_regular_file(destination, ec) &&
+                    !ec && fs::file_size(destination, ec) == 0 && !ec) return 0;
+                Sleep(100);
+            }
+            return 52;
+        }
+        const POINT at = SetPhysicalCursorPosition(icon);
+        if (abs(at.x - icon.x) > 2 || abs(at.y - icon.y) > 2) return 46;
+        SendLeftButton(MOUSEEVENTF_LEFTDOWN);
+        // Explorer may still be processing the first click after Win+D.
+        // Never start moving unless the only selection is our temporary file.
+        bool verified = false;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            Sleep(100);
+            const auto selected = DesktopShellService::GetSelectedDesktopPaths();
+            const bool singleTemp = selected.size() == 1 &&
+                !_wcsicmp(selected.front().c_str(), temp.c_str());
+            const bool sameTarget = onTarget();
+            POINT cursor{};
+            const bool stationary = GetPhysicalCursorPos(&cursor) &&
+                abs(cursor.x - at.x) <= 2 && abs(cursor.y - at.y) <= 2;
+            const bool pressed = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (singleTemp && sameTarget && stationary && pressed) {
+                verified = true;
+                break;
+            }
+            std::wcout << L"selection=" << selected.size() << L" temp=" << singleTemp
+                       << L" target=" << sameTarget << L" stationary=" << stationary
+                       << L" pressed=" << pressed << L"\n";
+            if (!selected.empty() || !sameTarget || !stationary || !pressed) break;
+        }
+        if (!verified) {
+            SendLeftButton(MOUSEEVENTF_LEFTUP);
+            return 47;
+        }
+        for (int i = 1; i <= 24; ++i)
+            SetPhysicalCursorPosition({icon.x + (dest.x - icon.x) * i / 24,
+                                       icon.y + (dest.y - icon.y) * i / 24});
+        Sleep(350);
+        SendLeftButton(MOUSEEVENTF_LEFTUP);
+        Sleep(800);
+        return 0;
+    }
+    // Read-only sampling. Omit personal paths from diagnostic logs.
+    if (argc == 3 && wcscmp(argv[1], L"--sample-layout") == 0) {
+        if (FAILED(OleInitialize(nullptr))) return 3;
+        auto start = GetTickCount64();
+        const auto duration = std::clamp(_wtoi(argv[2]), 0, 120000);
+        int samples = 0, errors = 0;
+        std::vector<std::string> last;
+        do {
+            std::vector<std::pair<std::wstring, POINT>> positions;
+            if (DesktopShellService::ReadDesktopPositions(positions)) {
+                std::vector<std::string> state;
+                for (const auto& [path, pt] : positions)
+                    state.push_back(std::to_string(std::hash<std::wstring>{}(path)) + "=" +
+                        std::to_string(pt.x) + "," + std::to_string(pt.y));
+                std::sort(state.begin(), state.end());
+                if (!samples || state != last) {
+                    std::cout << GetTickCount64() - start << " " << state.size();
+                    for (auto& item : state) std::cout << " " << item;
+                    std::cout << std::endl;
+                    last.swap(state);
+                }
+                ++samples;
+            } else ++errors;
+            if (!duration) break;
+            Sleep(28);
+        } while (GetTickCount64() - start < static_cast<ULONGLONG>(duration));
+        std::cout << "samples=" << samples << " errors=" << errors << "\n";
+        OleUninitialize();
+        return samples ? 0 : 2;
+    }
+    if (argc >= 2 && wcscmp(argv[1], L"--verify-fence-drop") == 0) {
+        if (FAILED(OleInitialize(nullptr))) return 3;
+        const int result = VerifyFenceDrop(argc, argv);
+        OleUninitialize();
+        return result;
+    }
 
     if (argc == 2 &&
         wcscmp(argv[1], L"--known-paths") == 0) {
@@ -170,6 +489,19 @@ int wmain(int argc, wchar_t** argv) {
                    << L" parent-class=" << parentClass << L"\n";
         const HRESULT oleHr = OleInitialize(nullptr);
         HWND native = DesktopShellService::GetNativeDesktopIconWindow();
+        const HWND host = GetAncestor(native, GA_ROOT);
+        bool above = false;
+        for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
+            if (w == host) break;
+            if (w == overlay) { above = true; break; }
+        }
+        IDropTarget* target = nullptr;
+        const bool hasDrop = DesktopShellService::GetDesktopDropTarget(&target);
+        if (target) target->Release();
+        std::wcout << L"above-host=" << above << L" minimized=" << IsIconic(overlay)
+                   << L" overlay-top=" << !!(GetWindowLongPtrW(overlay, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                   << L" host-top=" << !!(GetWindowLongPtrW(host, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                   << L" shell-drop=" << hasDrop << L"\n";
         std::wcout << L"native-chain=";
         for (int depth = 0; native && depth < 6; ++depth) {
             RECT nativeRect{};

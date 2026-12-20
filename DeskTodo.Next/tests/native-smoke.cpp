@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "Models/Fence.h"
+#include "Rendering/OverlayBounds.h"
 #include "Models/PomodoroTimer.h"
 #include "Models/TodoList.h"
 #include "Models/CaptureRegion.h"
@@ -20,6 +21,8 @@
 #include "Services/ConfigService.h"
 #include "Services/DesktopIconLayoutService.h"
 #include "Services/DesktopShellService.h"
+#include "Services/DesktopLayerSession.h"
+#include "Services/ExplorerDesktopDrop.h"
 #include "Services/DesktopOrganization.h"
 #include "Services/MonitorService.h"
 #include "Services/SnapManager.h"
@@ -30,6 +33,7 @@
 #include "Services/AtomicFile.h"
 #include "Utils/LaunchArguments.h"
 #include <shellapi.h>
+#include <ShlObj.h>
 
 namespace fs = std::filesystem;
 
@@ -42,6 +46,18 @@ std::unordered_map<std::wstring, int> recoveryWrites;
 std::wstring recoveryFailure;
 std::vector<std::pair<std::wstring, POINT>> recoveryBatchPositions;
 int recoveryBatchCalls = 0;
+std::vector<std::pair<LONG, std::wstring>> shellEvents;
+
+void WINAPI RecordShellEvent(LONG event, UINT, const void* path, const void*) {
+    shellEvents.emplace_back(event, static_cast<const wchar_t*>(path));
+}
+
+bool ReadRecoveryGrid(POINT& spacing, std::vector<POINT>& occupied) {
+    spacing = {100, 100};
+    occupied = {{21, 102}, {21, 202}}; // This PC and Recycle Bin
+    for (const auto& entry : recoveryPositions) occupied.push_back(entry.second);
+    return true;
+}
 
 bool QueueRecoveryPositions(const std::vector<std::pair<std::wstring, POINT>>& positions) {
     ++recoveryBatchCalls;
@@ -135,6 +151,49 @@ BOOL CALLBACK CheckSettingsOnMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
 }
 
 int main() {
+    {
+        const RECT screen{-2560, -200, 2560, 1440};
+        std::vector<Fence> widgets(3);
+        widgets[0].rect = {945, 29, 1486, 309};
+        widgets[1].rect = {1650, 29, 1810, 412};
+        widgets[2].rect = {-2580, -210, -2180, 250};
+        widgets[2].monitorOnline = false;
+        const RECT primarySurface{929, 13, 1826, 428};
+        const RECT spanning{-2560, -200, 1826, 428};
+        const RECT minimal{0, 0, 1, 1};
+        auto matches = [&](const RECT& expected, bool visible, bool dragging) {
+            const RECT actual = OverlayBounds(screen, widgets, visible, dragging);
+            return EqualRect(&actual, &expected);
+        };
+        Check(matches(primarySurface, true, false), "idle surface ignores offline monitors");
+        Check(matches(screen, true, true) && matches(primarySurface, true, false),
+              "cross-screen gesture expands once and releases the large surface on drop");
+        widgets[2].monitorOnline = true;
+        Check(matches(spanning, true, false), "reconnected monitor clips to negative desktop bounds");
+        Check(matches(minimal, false, false), "hidden widgets preserve a minimal message window");
+        widgets.clear();
+        Check(matches(minimal, true, false), "managed-only layout needs no full-screen buffer");
+    }
+    const HWND peer = reinterpret_cast<HWND>(static_cast<INT_PTR>(42));
+    Check(DesktopLayerSession::InsertionAnchor(peer, false, false) == peer &&
+          DesktopLayerSession::InsertionAnchor(peer, true, false) == HWND_TOP &&
+          DesktopLayerSession::InsertionAnchor(nullptr, false, true) == HWND_TOPMOST &&
+          DesktopLayerSession::InsertionAnchor(peer, true, true) == peer,
+          "show-desktop follows the host band without covering applications after restore");
+    const std::vector<std::wstring> roots{LR"(E:\Downloads\)"};
+    Check(DesktopTransfer::FromMappedFolder(roots, {LR"(e:\downloads\Folder)", LR"(E:\Downloads\a.txt)"}) &&
+          !DesktopTransfer::FromMappedFolder(roots, {LR"(E:\Downloads2\a.txt)"}) &&
+          !DesktopTransfer::FromMappedFolder(roots, {LR"(E:\Downloads\sub\a.txt)"}) &&
+          !DesktopTransfer::FromMappedFolder(roots, {LR"(E:\Downloads\a.txt)", LR"(C:\a.txt)"}) &&
+          !DesktopTransfer::FromMappedFolder(roots, {}),
+          "only an unmixed drag from the direct mapped directory can override Windows copy");
+    constexpr DWORD both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    Check(DesktopTransfer::ResolveKeys(true, MK_LBUTTON, both) == (MK_LBUTTON | MK_SHIFT) &&
+          DesktopTransfer::ResolveKeys(true, MK_CONTROL, both) == MK_CONTROL &&
+          DesktopTransfer::ResolveKeys(true, MK_ALT, both) == MK_ALT &&
+          DesktopTransfer::ResolveKeys(false, 0, both) == 0 &&
+          DesktopTransfer::ResolveKeys(true, 0, DROPEFFECT_COPY) == 0,
+          "mapped outbound defaults to move but preserves modifiers and allowed effects");
     const fs::path root = fs::current_path() / "DeskTodo.Next" / "build-current" / "runtime-native";
     std::error_code ec;
     fs::remove_all(root, ec);
@@ -184,13 +243,16 @@ int main() {
           "failed atomic replacement preserves previous state");
     CloseHandle(atomicLock);
 
-    FileMoveService mover;
+    FileMoveService mover(RecordShellEvent);
     const auto reservation = root / L"reservation";
     fs::create_directories(reservation);
     WriteText(reservation / L".desktodo-name-reservation", "DeskTodo.NameReservation.v1");
     SetEnvironmentVariableW(L"DESKTODO_DESKTOP_ROOT", root.c_str());
     Check(mover.RemoveDesktopNameReservation(reservation.wstring()) && !fs::exists(reservation),
           "empty legacy reservation is cleaned");
+    Check(shellEvents.size() == 1 && shellEvents.front().first == SHCNE_RMDIR &&
+          shellEvents.front().second == reservation.wstring(),
+          "reservation cleanup never refreshes the desktop parent");
     fs::create_directories(reservation);
     WriteText(reservation / L".desktodo-name-reservation", "DeskTodo.NameReservation.v1");
     WriteText(reservation / L"user-document.txt", "keep");
@@ -200,10 +262,14 @@ int main() {
     std::wstring movedPath;
 
     const fs::path sourceFile = root / "source" / "move.txt";
+    shellEvents.clear();
     WriteText(sourceFile, "move-data");
     FileMoveResult result = mover.MoveToDirectory(
         sourceFile.wstring(), (root / "target").wstring(), false, &movedPath);
     Check(result == FileMoveResult::Success, "regular file move succeeds");
+    Check(shellEvents.size() == 2 && shellEvents[0].first == SHCNE_DELETE &&
+          shellEvents[0].second == sourceFile.wstring() && shellEvents[1].first == SHCNE_CREATE &&
+          shellEvents[1].second == movedPath, "mapped drop only notifies the moved child at each end");
     Check(!fs::exists(sourceFile), "source disappears after successful move");
     Check(ReadText(root / "target" / "move.txt") == "move-data", "target content is preserved");
 
@@ -259,8 +325,13 @@ int main() {
     Check(!fs::exists(desktopRoot / "Project") &&
           fs::exists(fenceRoot / "Project" / "nested" / "visible.txt"),
           "fence path contains the real folder and desktop has no duplicate");
+    shellEvents.clear();
     result = mover.MoveToDirectory(
         (fenceRoot / "Project").wstring(), desktopRoot.wstring(), false, &movedPath);
+    Check(shellEvents.size() == 2 && shellEvents[0].first == SHCNE_RMDIR &&
+          shellEvents[0].second == (fenceRoot / "Project").wstring() &&
+          shellEvents[1].first == SHCNE_MKDIR && shellEvents[1].second == (desktopRoot / "Project").wstring(),
+          "dragging out a directory does not re-enumerate the desktop or its other groups");
     Check(result == FileMoveResult::Success &&
           fs::exists(desktopRoot / "Project" / "nested" / "visible.txt") &&
           !fs::exists(fenceRoot / "Project"),
@@ -288,7 +359,7 @@ int main() {
     std::vector<Fence> restored;
     int configVersion = 0;
     Check(JsonDeserialize(json, restored, &configVersion), "serialized layout can be parsed");
-    Check(configVersion == 9, "per-item monitor-aware layout uses config version nine");
+    Check(configVersion == 10, "physical storage layout uses config version ten");
     Check(restored.size() == 1, "one fence is restored");
     Check(restored.size() == 1 && restored[0].itemOrder == fence.itemOrder,
           "item grid order survives round trip");
@@ -401,7 +472,7 @@ int main() {
           recoveredFromLastGood.loadedFromLastGood &&
           recoveredFromLastGood.fences.size() == 1 &&
           recoveredFromLastGood.fences[0].rect.left == changedFence.rect.left &&
-          recoveredFromLastGood.version == 9,
+          recoveredFromLastGood.version == 10,
           "truncated primary config recovers the last complete atomic snapshot");
     WriteText(
         configRoot / "config.json",
@@ -928,6 +999,8 @@ int main() {
           "cancelled old targets cannot snap newly dropped folders or shortcuts back");
     DesktopIconLayoutService persistedDrop;
     Check(persistedDrop.Load(), "native drop anchors are saved immediately");
+    Check(persistedDrop.Anchors().size() == 2 && persistedDrop.Anchors()[0].userPlaced &&
+          persistedDrop.Anchors()[1].userPlaced, "explicit drops remain protected after restart");
     Check(persistedDrop.UpdateFromPositions(primaryOnly,
         {{ draggedFolder.wstring(), {400, 300} },
          { draggedShortcut.wstring(), {500, 300} }}),
@@ -972,6 +1045,79 @@ int main() {
         "column repair retains the real grid offset and skips system icons and fences");
     Check(!DesktopIconLayoutService::PlanColumnSlots({-800,0,-700,90}, {100,100},
         {}, {}, slots) && slots.back().second.y == 311, "insufficient space keeps the previous plan intact");
+    using Slot = DesktopIconLayoutService::RecoverySlot;
+    std::vector<Slot> automatic{
+        {{-679,302}, {-779,202}}, {{-779,402}, {-779,402}},
+        {{-779,502}, {-779,402}}, {{-279,202}, {-279,202}, true}};
+    Check(DesktopIconLayoutService::PlanRecoverySlots({-800,0,0,700}, {100,100},
+        {{-779,102},{-779,202},{-679,302},{-779,402},{-779,502},{-279,202}},
+        {{-800,502,-700,600}}, automatic, true) &&
+        automatic[0].target.x == -779 && automatic[0].target.y == 2 &&
+        automatic[1].target.y == 402 && automatic[2].target.y == 302 &&
+        automatic[3].target.x == -279 && automatic[3].target.y == 202,
+        "startup fills holes without displacing manual, correctly aligned or system icons");
+    std::vector<Slot> overlapping{{{21,102}, {21,102}}};
+    Check(DesktopIconLayoutService::PlanRecoverySlots({0,0,800,600}, {100,100},
+        {{21,102},{21,102}}, {}, overlapping, false) &&
+        overlapping[0].target.y == 2, "one visible duplicate still reserves the shared cell");
+    std::vector<Slot> reconnect{{{21,2},{321,302}}, {{21,102},{21,102}}};
+    Check(DesktopIconLayoutService::PlanRecoverySlots({0,0,800,600}, {100,100},
+        {{21,2},{21,102}}, {}, reconnect, false) && reconnect[0].target.x == 321 &&
+        reconnect[0].target.y == 302 && reconnect[1].target.y == 102,
+        "hotplug restores valid anchors without compacting intentional gaps");
+    DesktopIconLayoutService startup(ReadRecoveryPosition, nullptr, QueueRecoveryPositions, ReadRecoveryGrid);
+    recoveryPositions = {{primaryIcon.wstring(), {21,302}}, {secondaryIcon.wstring(), {121,402}},
+                         {draggedFolder.wstring(), {521,402}}};
+    Check(startup.UpdateFromPositions(dualTopology, {{primaryIcon.wstring(), {21,302}},
+          {secondaryIcon.wstring(), {21,302}}}) &&
+          startup.RecordUserPlacement(dualTopology, draggedFolder.wstring(), {521,402}),
+          "seed duplicate legacy anchors and one user drop");
+    const std::vector<std::wstring> groupedPaths{draggedShortcut.wstring()};
+    recoveryBatchCalls = 0;
+    startup.BeginTopologyRecovery(dualTopology, groupedPaths, {primary.stableId});
+    Check(!startup.PrepareRecovery(dualTopology, groupedPaths, {}) && recoveryBatchCalls == 0 &&
+          startup.PrepareRecovery(dualTopology, groupedPaths, {}),
+          "startup waits for consecutive stable desktop samples");
+    startup.ProcessTopologyRecoveryBatch(6, groupedPaths);
+    Check(recoveryBatchCalls == 1 && recoveryBatchPositions.size() == 1 &&
+          recoveryBatchPositions.front().first == secondaryIcon.wstring() &&
+          recoveryBatchPositions.front().second.x == 21 && recoveryBatchPositions.front().second.y == 2 &&
+          fs::exists(iconStateRoot / "desktop-icon-layout.before-compact.dat"),
+          "startup backs up and submits only the displaced shortcut");
+    recoveryPositions[secondaryIcon.wstring()] = {21,2};
+    startup.ProcessTopologyRecoveryBatch(6, groupedPaths);
+    Check(!startup.HasPendingTopologyRecovery() && recoveryBatchCalls == 1 &&
+          startup.CaptureStable(dualTopology, groupedPaths) && !startup.HasPendingTopologyRecovery(),
+          "idle capture after repair does not schedule another rearrangement");
+    recoveryPositions[secondaryIcon.wstring()] = {421,502};
+    startup.BeginTopologyRecovery(dualTopology, groupedPaths);
+    recoveryPositions[draggedFolder.wstring()] = {21,2};
+    Check(startup.RecordUserPlacement(dualTopology, draggedFolder.wstring(), {21,2}) &&
+          startup.PrepareRecovery(dualTopology, groupedPaths, {}),
+          "a new user drop takes priority over another pending destination");
+    startup.ProcessTopologyRecoveryBatch(6, groupedPaths);
+    Check(recoveryBatchPositions.size() == 1 && recoveryBatchPositions.front().first == secondaryIcon.wstring() &&
+          recoveryBatchPositions.front().second.y != 2,
+          "recovery does not overwrite the newly dropped file or resubmit unrelated icons");
+    DesktopIconLayoutService swapped(ReadRecoveryPosition, nullptr, QueueRecoveryPositions, ReadRecoveryGrid);
+    recoveryPositions = {{primaryIcon.wstring(), {2070,150}}, {secondaryIcon.wstring(), {21,302}}};
+    Check(swapped.UpdateFromPositions(dualTopology, {{primaryIcon.wstring(), {21,302}},
+        {secondaryIcon.wstring(), {2070,150}}}), "seed projected multi-monitor anchors");
+    swapped.BeginTopologyRecovery(dualTopology);
+    Check(swapped.PrepareRecovery(dualTopology, {}, {}), "reconnect can exchange occupied cells across monitors");
+    swapped.ProcessTopologyRecoveryBatch(6);
+    Check(recoveryBatchPositions.size() == 2 && recoveryBatchPositions.front().second.x == 21 &&
+        recoveryBatchPositions.front().second.y == 302 && recoveryBatchPositions.back().second.x == 2070 &&
+        recoveryBatchPositions.back().second.y == 150, "temporary projections do not replace either saved anchor");
+    POINT freeCell{};
+    Check(DesktopShellService::FindFreeCell({-800,0,0,600}, {-779,102}, {100,140}, 48,
+        {{-778,103}}, freeCell) && freeCell.x == -679 && freeCell.y == 102,
+        "drop uses the nearest free cell on the same screen despite DPI rounding");
+    Check(!DesktopShellService::FindFreeCell({0,0,100,100}, {21,2}, {100,100}, 48,
+        {{21,2}}, freeCell), "a full monitor cannot spill onto a neighbouring display or displace another icon");
+    Check(DesktopShellService::FindFreeCell({0,0,300,300}, {121,102}, {100,100}, 48,
+        {{21,2}}, freeCell) && freeCell.x == 121 && freeCell.y == 102,
+        "an unoccupied drop point is preserved");
     SetEnvironmentVariableW(L"DESKTODO_DESKTOP_ROOT", nullptr);
     SetEnvironmentVariableW(L"DESKTODO_DATA_ROOT", nullptr);
 
@@ -1067,6 +1213,20 @@ int main() {
     const CapturePropertyLayout textProperties = CaptureToolbar::BuildProperty(
         toolbar, { 0, 0, 1920, 1080 }, true);
     Check(textProperties.bounds.bottom < toolbar.bounds.top, "properties flip above an upper toolbar");
+    RECT stack{}, overlap{};
+    UnionRect(&stack, &toolbar.bounds, &textProperties.bounds);
+    auto hint = CaptureToolbar::HintBounds(toolbar.buttons.back(), stack, {0,0,1920,1080}, 120);
+    Check(!IsRectEmpty(&hint) && !IntersectRect(&overlap, &hint, &stack) && hint.right <= 1920,
+          "capture hint clears an upper property panel and stays on the same monitor");
+    const RECT narrowScreen{-500, -200, 0, 540};
+    auto narrowBar = CaptureToolbar::Build({-450,-195,-20,-180}, narrowScreen);
+    auto narrowProps = CaptureToolbar::BuildProperty(narrowBar, narrowScreen, true);
+    UnionRect(&stack, &narrowBar.bounds, &narrowProps.bounds);
+    hint = CaptureToolbar::HintBounds(narrowBar.buttons.front(), stack, narrowScreen, 120);
+    Check(hint.left >= narrowScreen.left && hint.top >= stack.bottom &&
+          narrowProps.fontButton.left >= narrowScreen.left &&
+          narrowProps.colorButtons.back().right <= narrowScreen.right,
+          "negative-origin monitor contains text options and lower hint");
     Check(textProperties.bounds.left >= 0 && textProperties.bounds.right <= 1920 &&
           textProperties.bounds.top >= 0 && textProperties.bounds.bottom <= 1080,
           "capture text property panel remains inside the physical screen bounds");

@@ -186,7 +186,7 @@ LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         CreateWindowW(L"STATIC", L"显示模式", WS_CHILD | WS_VISIBLE,
             S(c, 245), S(c, 18), S(c, 70), S(c, 24), w, nullptr, nullptr, nullptr);
         c->modeCombo = CreateWindowW(WC_COMBOBOXW, L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-            S(c, 315), S(c, 16), S(c, 150), S(c, 180), w, reinterpret_cast<HMENU>(ModeId), nullptr, nullptr);
+            S(c, 315), S(c, 16), S(c, 150), S(c, 180), w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ModeId)), nullptr, nullptr);
         SendMessageW(c->modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"始终显示"));
         SendMessageW(c->modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"空闲检测"));
         SendMessageW(c->modeCombo, CB_SETCURSEL, c->mode, 0);
@@ -197,9 +197,9 @@ LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         c->idleEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", idleText,
             WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
             S(c, 558), S(c, 15), S(c, 65), S(c, 26), w,
-            reinterpret_cast<HMENU>(IdleSecondsId), nullptr, nullptr);
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IdleSecondsId)), nullptr, nullptr);
         HWND combo = CreateWindowW(WC_COMBOBOXW, L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-            S(c, 640), S(c, 16), S(c, 250), S(c, 300), w, reinterpret_cast<HMENU>(PresetId), nullptr, nullptr);
+            S(c, 640), S(c, 16), S(c, 250), S(c, 300), w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(PresetId)), nullptr, nullptr);
         for (const auto& p : Presets) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.name));
         SendMessageW(combo, CB_SETCURSEL, 0, 0);
 
@@ -214,18 +214,18 @@ LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 S(c, x + 330), S(c, y), S(c, 70), S(c, 22), w, nullptr, nullptr, nullptr);
             c->sliders[i] = CreateWindowW(TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ,
                 S(c, x), S(c, y + 22), S(c, 400), S(c, 36), w,
-                reinterpret_cast<HMENU>(SliderBase + i), nullptr, nullptr);
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(SliderBase + i)), nullptr, nullptr);
             SendMessageW(c->sliders[i], TBM_SETRANGE, TRUE, MAKELONG(0, 1000));
         }
 
         CreateWindowW(L"BUTTON", L"保存设置", WS_CHILD | WS_VISIBLE,
             S(c, 410), S(c, 548), S(c, 140), S(c, 42), w,
-            reinterpret_cast<HMENU>(SaveOnlyId), nullptr, nullptr);
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(SaveOnlyId)), nullptr, nullptr);
 
         CreateWindowW(L"BUTTON", L"应用并启动", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-            S(c, 570), S(c, 548), S(c, 140), S(c, 42), w, reinterpret_cast<HMENU>(ApplyId), nullptr, nullptr);
+            S(c, 570), S(c, 548), S(c, 140), S(c, 42), w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ApplyId)), nullptr, nullptr);
         CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE,
-            S(c, 730), S(c, 548), S(c, 120), S(c, 42), w, reinterpret_cast<HMENU>(CancelId), nullptr, nullptr);
+            S(c, 730), S(c, 548), S(c, 120), S(c, 42), w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(CancelId)), nullptr, nullptr);
         Refresh(c);
         EnumChildWindows(w, [](HWND child, LPARAM value) -> BOOL {
             auto* context = reinterpret_cast<Context*>(value);

@@ -1,6 +1,8 @@
 #include "ShellIntegrationService.h"
 
 #include "DesktopPathService.h"
+#include "ManagedStorage.h"
+#include <wrl/client.h>
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -110,40 +112,62 @@ bool IsProtectedDesktopItem(const std::wstring& path) {
 bool CreateItemShortcut(const std::wstring& targetPath,
                         const std::wstring& destinationDirectory,
                         std::wstring* shortcutPath) {
+    using Microsoft::WRL::ComPtr;
+    namespace fs = std::filesystem;
     if (shortcutPath) shortcutPath->clear();
-    if (targetPath.empty() || destinationDirectory.empty() ||
-        !std::filesystem::exists(targetPath)) return false;
-
     std::error_code error;
-    std::filesystem::create_directories(destinationDirectory, error);
+    const fs::path target(targetPath), directory(destinationDirectory);
+    if (!target.is_absolute() || !ManagedStorage::Directory(directory) ||
+        !fs::exists(target, error)) return false;
+    const bool folder = fs::is_directory(target, error);
     if (error) return false;
-
-    const std::filesystem::path target(targetPath);
-    std::wstring base = target.filename().wstring();
+    const bool copyLink = !folder && !_wcsicmp(target.extension().c_str(), L".lnk");
+    std::wstring base = (copyLink ? target.stem() : target.filename()).wstring();
     if (base.empty()) base = L"项目";
-    std::filesystem::path destination =
-        std::filesystem::path(destinationDirectory) / (base + L".lnk");
-    for (int index = 2; std::filesystem::exists(destination) && index < 10000; ++index) {
-        destination = std::filesystem::path(destinationDirectory) /
-            (base + L" (" + std::to_wstring(index) + L").lnk");
+    for (int index = 1; index <= 10000; ++index) {
+        const auto suffix = index == 1 ? L"" : L" (" + std::to_wstring(index) + L")";
+        const auto destination = directory / (base + suffix + L".lnk");
+        ComPtr<IShellLinkW> link;
+        ComPtr<IPersistFile> persist;
+        if (!copyLink && (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&link))) || FAILED(link.As(&persist)))) return false;
+        const auto attributes = GetFileAttributesW(destination.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            // A previous run may have committed the link just before a failed
+            // config save. Reuse only the same reference, never a namesake.
+            if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            if (copyLink) {
+                if (!ManagedStorage::Identical(target, destination)) continue;
+            } else {
+                wchar_t path[32768]{}, arguments[2]{};
+                if (FAILED(persist->Load(destination.c_str(), STGM_READ)) ||
+                    link->GetPath(path, 32768, nullptr, SLGP_RAWPATH) != S_OK ||
+                    _wcsicmp(NormalizePathIdentity(path).c_str(), NormalizePathIdentity(targetPath).c_str()) ||
+                    FAILED(link->GetArguments(arguments, 2)) || arguments[0]) continue;
+            }
+        } else {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+            GUID guid{};
+            wchar_t unique[40]{};
+            if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, unique, 40)) return false;
+            const auto stage = directory / unique;
+            if (!CreateDirectoryW(stage.c_str(), nullptr)) return false;
+            const auto temporary = stage / L"item.lnk";
+            const bool saved = copyLink ? CopyFileW(target.c_str(), temporary.c_str(), TRUE) != FALSE :
+                SUCCEEDED(link->SetPath(targetPath.c_str())) &&
+                SUCCEEDED(link->SetWorkingDirectory((folder ? target : target.parent_path()).c_str())) &&
+                SUCCEEDED(persist->Save(temporary.c_str(), TRUE));
+            persist.Reset();
+            link.Reset();
+            const bool published = saved && MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH);
+            if (!published) DeleteFileW(temporary.c_str());
+            RemoveDirectoryW(stage.c_str());
+            if (!published) return false;
+        }
+        if (shortcutPath) *shortcutPath = destination.wstring();
+        return true;
     }
-
-    IShellLinkW* shellLink = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&shellLink)))) return false;
-    shellLink->SetPath(targetPath.c_str());
-    shellLink->SetWorkingDirectory(
-        (std::filesystem::is_directory(target, error) ? target : target.parent_path()).c_str());
-
-    IPersistFile* persist = nullptr;
-    bool saved = false;
-    if (SUCCEEDED(shellLink->QueryInterface(IID_PPV_ARGS(&persist)))) {
-        saved = SUCCEEDED(persist->Save(destination.c_str(), TRUE));
-        persist->Release();
-    }
-    shellLink->Release();
-    if (saved && shortcutPath) *shortcutPath = destination.wstring();
-    return saved;
+    return false;
 }
 
 bool EnsureDesktopShortcut(const std::wstring& executablePath) {

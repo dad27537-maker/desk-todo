@@ -117,8 +117,8 @@ private:
     void CompleteCapture();
     void PaintCapture(HDC dc);
     void PaintCaptureToolbar(HDC dc);
-    void PaintCaptureProperties(HDC dc);
-    void PaintCaptureHint(HDC dc);
+    void PaintCaptureProperties(HDC dc, const CapturePropertyLayout& layout);
+    void PaintCaptureHint(HDC dc, const CaptureToolbarLayout& toolbar, RECT stack, RECT screen);
     void PaintMagnifier(HDC dc);
     void PaintAnnotations(HDC dc, POINT origin = {});
     void PaintPin(Pin& pin, HDC dc);

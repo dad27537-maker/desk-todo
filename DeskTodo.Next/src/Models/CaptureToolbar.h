@@ -83,8 +83,9 @@ inline CapturePropertyLayout BuildProperty(const CaptureToolbarLayout& toolbar,
                                            int height = 46,
                                            int gap = 8) {
     CapturePropertyLayout layout;
-    const int width = showFont ? 570 : 440;
-    LONG left = toolbar.bounds.left;
+    const LONG ideal = showFont ? 600L : 440L;
+    const LONG width = (std::min)(ideal, (std::max)(1L, screen.right - screen.left - 2 * gap));
+    LONG left = (toolbar.bounds.left + toolbar.bounds.right - width) / 2;
     LONG top = toolbar.bounds.bottom + gap;
     if (toolbar.above && toolbar.bounds.top >= screen.top + height + gap)
         top = toolbar.bounds.top - gap - height;
@@ -96,8 +97,8 @@ inline CapturePropertyLayout BuildProperty(const CaptureToolbarLayout& toolbar,
 
     LONG cursor = left + 10;
     if (showFont) {
-        layout.fontButton = { cursor, top + 7, cursor + 132, top + height - 7 };
-        cursor += 140;
+        layout.fontButton = { cursor, top + 7, cursor + 152, top + height - 7 };
+        cursor += 160;
     }
     for (size_t index = 0; index < layout.widthButtons.size(); ++index) {
         layout.widthButtons[index] = { cursor, top + 7, cursor + 38, top + height - 7 };
@@ -108,7 +109,26 @@ inline CapturePropertyLayout BuildProperty(const CaptureToolbarLayout& toolbar,
         layout.colorButtons[index] = { cursor, top + 9, cursor + 28, top + height - 9 };
         cursor += 30;
     }
+    if (width < ideal) {
+        auto fit = [&](RECT& r) {
+            r.left = left + MulDiv(r.left - left, width, ideal);
+            r.right = left + MulDiv(r.right - left, width, ideal);
+        };
+        if (showFont) fit(layout.fontButton);
+        for (auto& r : layout.widthButtons) fit(r);
+        for (auto& r : layout.colorButtons) fit(r);
+    }
     return layout;
+}
+
+inline RECT HintBounds(const RECT& button, RECT stack, const RECT& screen, LONG width) {
+    width = (std::min)(width, (std::max)(1L, screen.right - screen.left - 8));
+    const LONG left = (std::clamp)((button.left + button.right - width) / 2, screen.left + 4,
+        (std::max)(screen.left + 4, screen.right - width - 4));
+    LONG top = stack.top - 38;
+    if (top < screen.top + 4) top = stack.bottom + 8;
+    if (top + 30 > screen.bottom) return {};
+    return {left, top, left + width, top + 30};
 }
 
 }

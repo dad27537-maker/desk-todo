@@ -47,11 +47,14 @@ bool ResolveContainmentPath(const std::wstring& value,
 
 }
 
+FileMoveService::FileMoveService(ShellNotify notify)
+    : notify_(notify ? notify : SHChangeNotify) {}
+
 FileMoveResult FileMoveService::MoveToDirectory(const std::wstring& sourcePath,
                                                 const std::wstring& targetDirectory,
                                                 bool overwrite,
                                                 std::wstring* movedPath,
-                                                bool reserveDesktopName) {
+                                                bool reserveDesktopName, bool renameOnly) {
     if (movedPath) movedPath->clear();
     try {
         if (sourcePath.empty() || targetDirectory.empty()) return FileMoveResult::Failed;
@@ -99,6 +102,7 @@ FileMoveResult FileMoveService::MoveToDirectory(const std::wstring& sourcePath,
             RemovePath(targetPath);
         }
         const bool targetExists = std::filesystem::exists(targetPath);
+        if (targetExists && renameOnly) return FileMoveResult::Failed;
         if (targetExists && !overwrite) return FileMoveResult::Conflict;
 
         const DWORD sourceAttributes = GetFileAttributesW(sourcePath.c_str());
@@ -125,6 +129,7 @@ FileMoveResult FileMoveService::MoveToDirectory(const std::wstring& sourcePath,
                                     MOVEFILE_WRITE_THROUGH) == TRUE;
         }
         // 同卷原子重命名失败（文件夹被占用等）或跨卷 → fallback 到 copy+delete
+        if (!completed && renameOnly) return FileMoveResult::Failed;
         if (!completed) {
             std::wstring stagingDirectory;
             for (unsigned attempt = 0; attempt < 100; ++attempt) {
@@ -152,13 +157,11 @@ FileMoveResult FileMoveService::MoveToDirectory(const std::wstring& sourcePath,
                     // copy of the successfully removed source children.
                     if (movedPath) *movedPath = targetPath;
                     RemovePath(stagingDirectory);
-                    SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
-                                   targetPath.c_str(), nullptr);
-                    const std::wstring sourceParent = source.parent_path().wstring();
-                    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
-                                   sourceParent.c_str(), nullptr);
-                    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
-                                   targetDirectory.c_str(), nullptr);
+                    notify_(SHCNE_MKDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                            targetPath.c_str(), nullptr);
+                    // Only the retained source directory lost children.
+                    notify_(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                            sourcePath.c_str(), nullptr);
                     return FileMoveResult::CopyCompletedSourceRetained;
                 } else {
                     RemovePath(targetPath);
@@ -217,7 +220,7 @@ bool FileMoveService::CreateNameReservation(const std::wstring& path, bool direc
         RemovePath(path);
         return false;
     }
-    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, path.c_str(), nullptr);
+    notify_(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, path.c_str(), nullptr);
     return true;
 }
 
@@ -248,11 +251,8 @@ bool FileMoveService::RemoveDesktopNameReservation(
     const bool directory = attributes != INVALID_FILE_ATTRIBUTES &&
         (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (!RemovePath(reservation)) return false;
-    SHChangeNotify(directory ? SHCNE_RMDIR : SHCNE_DELETE,
-                   SHCNF_PATHW | SHCNF_FLUSH,
-                   reservation.c_str(), nullptr);
-    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH,
-                   desktop.c_str(), nullptr);
+    notify_(directory ? SHCNE_RMDIR : SHCNE_DELETE,
+            SHCNF_PATHW | SHCNF_FLUSH, reservation.c_str(), nullptr);
     return true;
 }
 
@@ -340,17 +340,11 @@ void FileMoveService::NotifyShellMove(const std::wstring& sourcePath,
                                       DWORD sourceAttributes) const {
     const bool isDirectory = sourceAttributes != INVALID_FILE_ATTRIBUTES &&
                              (sourceAttributes & FILE_ATTRIBUTE_DIRECTORY);
-    SHChangeNotify(isDirectory ? SHCNE_RMDIR : SHCNE_DELETE,
-                   SHCNF_PATHW | SHCNF_FLUSH,
-                   sourcePath.c_str(), nullptr);
-    SHChangeNotify(isDirectory ? SHCNE_MKDIR : SHCNE_CREATE,
-                   SHCNF_PATHW | SHCNF_FLUSH,
-                   targetPath.c_str(), nullptr);
-
-    const std::wstring sourceParent = std::filesystem::path(sourcePath).parent_path().wstring();
-    const std::wstring targetParent = std::filesystem::path(targetPath).parent_path().wstring();
-    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH,
-                   sourceParent.c_str(), nullptr);
-    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH,
-                   targetParent.c_str(), nullptr);
+    // These two child notifications cover mapped-folder moves in either
+    // direction. Updating the Desktop parent would also resurrect unrelated
+    // logical members until the next filter reconciliation.
+    notify_(isDirectory ? SHCNE_RMDIR : SHCNE_DELETE,
+            SHCNF_PATHW | SHCNF_FLUSH, sourcePath.c_str(), nullptr);
+    notify_(isDirectory ? SHCNE_MKDIR : SHCNE_CREATE,
+            SHCNF_PATHW | SHCNF_FLUSH, targetPath.c_str(), nullptr);
 }

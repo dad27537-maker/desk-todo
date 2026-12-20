@@ -45,6 +45,11 @@ struct Fence {
     std::wstring folderPath;
     bool isMappedFolder = false;
     FenceKind kind = FenceKind::Standard;
+    bool managedStorage = false;
+    bool migrationPending = false;
+    std::wstring pendingDirectory;
+    bool IsManaged() const { return managedStorage && !isMappedFolder && kind == FenceKind::Standard; }
+    bool UsesDirectory() const { return isMappedFolder || IsManaged(); }
     MonitorService::MonitorRelativePlacement monitorPlacement;
     // Runtime only. A fence assigned to an offline monitor keeps its persisted
     // placement and is not projected onto another monitor.

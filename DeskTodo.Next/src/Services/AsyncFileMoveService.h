@@ -8,6 +8,7 @@ struct AsyncFileMoveRequest {
     std::wstring targetDirectory;
     bool overwrite = false;
     bool reserveDesktopName = false;
+    bool renameOnly = false;
 };
 
 struct AsyncFileMoveOutcome {

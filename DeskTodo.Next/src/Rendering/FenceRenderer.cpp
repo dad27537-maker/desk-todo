@@ -137,14 +137,20 @@ bool FenceRenderer::CreateRenderTarget(HDC hdc, int w, int h) {
 
     RECT rc = { 0, 0, w, h };
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        // The final destination is a CPU DIB for UpdateLayeredWindow.
+        // Drawing into it directly avoids GPU staging/readback caches.
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                           D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f,
         96.0f);
 
     HRESULT hr = s_d2dFactory->CreateDCRenderTarget(&props, &renderTarget);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+        props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        hr = s_d2dFactory->CreateDCRenderTarget(&props, &renderTarget);
+        if (FAILED(hr)) return false;
+    }
 
     hr = renderTarget->BindDC(hdc, &rc);
     if (FAILED(hr)) { SafeRelease(renderTarget); return false; }

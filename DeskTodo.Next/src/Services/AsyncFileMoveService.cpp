@@ -15,7 +15,7 @@ bool AsyncFileMoveService::Start(AsyncFileMoveRequest request) {
                 outcome.result = service.MoveToDirectory(
                     request.sourcePath, request.targetDirectory,
                     request.overwrite, &outcome.movedPath,
-                    request.reserveDesktopName);
+                    request.reserveDesktopName, request.renameOnly);
                 if (SUCCEEDED(initialized)) CoUninitialize();
                 return outcome;
             });

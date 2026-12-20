@@ -37,7 +37,20 @@ int main() {
         }
         if (quit) {
             MSG message{};
-            if (!PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE) || message.wParam != 7) {
+            // PostQuitMessage generates WM_QUIT once pending posted messages
+            // have drained. Exercise the real outer loop, including any
+            // activation/IME messages left behind by DestroyWindow.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    if (message.message == WM_QUIT) break;
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                } else {
+                    MsgWaitForMultipleObjectsEx(0, nullptr, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+            }
+            if (message.message != WM_QUIT || message.wParam != 7) {
                 std::cerr << "Expected forwarded WM_QUIT(7), received " << message.message << "/" << message.wParam << "\n";
                 return 1;
             }

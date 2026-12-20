@@ -39,7 +39,9 @@ public:
     FenceManager();
     ~FenceManager();
 
-    bool Initialize(HINSTANCE hInstance);
+    bool Initialize(HINSTANCE hInstance, bool handOffFiles = false);
+    bool ChooseStorageRoot(HWND owner);
+    const std::wstring& StorageRoot() const { return storageRoot; }
     void Shutdown();
 
     std::vector<Fence> GetAllFences() const;
@@ -47,6 +49,7 @@ public:
     Fence* GetFenceById(const std::wstring& id);
     FenceHitTestResult HitTest(POINT screenPt) const;
     void BringToFront(const std::wstring& fenceId);
+    Fence* CreateStorageFenceAt(POINT point, const std::wstring& directory);
     Fence* CreateFenceAt(POINT point, const std::wstring& title,
                          const std::wstring& folderPath = L"", bool mappedFolder = false);
     Fence* CreateGameFenceAt(POINT point, const std::wstring& title = L"\u6e38\u620f");
@@ -133,6 +136,7 @@ public:
         bool syncDesktop = true);
     void RefreshAllFenceItems();
     bool PollMappedFolders();
+    void CommitMappedMove(const std::wstring& source, const std::wstring& destination);
     void LayoutFenceItems(const std::wstring& fenceId);
     int HitTestItem(POINT screenPt, std::wstring& outFenceId) const;
     void ClearItemHover(const std::wstring& fenceId);
@@ -164,11 +168,19 @@ private:
     // shutdown cleanup from overwriting a corrupt or temporarily inaccessible
     // layout with an empty/default one.
     bool configWritesEnabled = false;
+    bool filesOwnedByDeskBox = false;
     bool layoutRestored = false;
+    std::wstring storageRoot;
+    static std::wstring ReadStorageRoot();
+    bool AdoptStorage(Fence& fence);
+    bool MigrateStorage(HWND owner, bool relocate);
+    bool StoreMember(Fence& fence, const std::wstring& source);
+    void AppendReferences(const Fence& fence, std::vector<DesktopItem>& items);
 
     void GenerateDefaultFences();
     Fence* AppendFenceAt(POINT point, const std::wstring& title,
-                         const std::wstring& folderPath, bool mappedFolder);
+                         const std::wstring& folderPath, bool mappedFolder,
+                         FenceKind kind = FenceKind::Standard);
     void SyncItemOrder(Fence& fence);
     std::wstring CreateFenceId() const;
     void ApplySearchFilter(Fence& fence);

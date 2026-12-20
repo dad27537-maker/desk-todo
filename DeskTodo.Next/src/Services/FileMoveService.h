@@ -15,17 +15,21 @@ enum class FileMoveResult {
 
 class FileMoveService {
 public:
+    using ShellNotify = void (WINAPI*)(LONG, UINT, const void*, const void*);
+    explicit FileMoveService(ShellNotify notify = nullptr);
     FileMoveResult MoveToDirectory(const std::wstring& sourcePath,
                                    const std::wstring& targetDirectory,
                                    bool overwrite,
                                    std::wstring* movedPath = nullptr,
-                                   bool reserveDesktopName = false);
+                                   bool reserveDesktopName = false,
+                                   bool renameOnly = false);
     bool EnsureDesktopNameReserved(const std::wstring& managedPath);
     bool RemoveDesktopNameReservation(const std::wstring& managedPath);
     bool IsSamePath(const std::wstring& path1, const std::wstring& path2) const;
     bool IsSameVolume(const std::wstring& path1, const std::wstring& path2) const;
 
 private:
+    ShellNotify notify_;
     bool CopyPath(const std::wstring& sourcePath, const std::wstring& targetPath) const;
     bool RemovePath(const std::wstring& path) const;
     bool CreateNameReservation(const std::wstring& path, bool directory) const;

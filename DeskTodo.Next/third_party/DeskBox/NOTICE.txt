@@ -1,6 +1,6 @@
 DeskBox
 Copyright © 2026 Tianyu Zhu (朱天雨). All rights reserved.
-https://github.com/Tianyu199509/DeskBox/tree/56e2509a4ad630f92ae33b28c2118941d686e696
+https://github.com/Tianyu199509/DeskBox/tree/c815bf361fbb6599d71006c7b9aa46c0f02f25a6
 SPDX-License-Identifier: GPL-3.0-only
 
 Modified for DeskTodo.Next on 2026-12-12. The C++ desktop organization
@@ -8,4 +8,20 @@ implementation adapts DeskBox's DesktopOrganizationClassifier, scanner
 exclusions, DesktopOrganizationPlacementPlanner, WidgetSnapCalculator,
 rule priorities and preview workflow to native Win32 controls,
 logical file membership and monitor-relative desktop origins.
+Further adapted on 2026-12-15. DesktopLayerSession follows the desktop
+host ordering and promotion model of WidgetLayerService and
+ShowDesktopLayerSession. ExplorerDesktopDrop adapts FileDropIntentPolicy,
+TransferIntentEngine and Shell drop delegation for native OLE. The folder
+watcher and opt-in storage workflow adapt FolderWatcherService and the
+managed storage model to DeskTodo's existing mapped folders.
+The WidgetHost subtree includes DeskBox main at c815bf3, its bundled third-party
+notices and the upstream GPL license. DeskTodo changes dated 2026-12-15
+integrate the tray menu, process lifecycle, storage selection, isolated data
+profile and command dispatch, and adapt the Rust COM extension for MSVC.
+Changes on 2026-12-19 unify file widgets, drag/drop, storage and the tray
+menu, migrate legacy layouts and coordinate screen identity and tool locks.
+The unpackaged x64 build does not deploy a signed MSIX registration.
 See LICENSE for the upstream GNU General Public License version 3.
+Further changes on 2026-12-19 integrate the upstream display-order fixes,
+folder organization, migration of per-widget settings and history,
+joint layout backups, and batched monitor resolution.

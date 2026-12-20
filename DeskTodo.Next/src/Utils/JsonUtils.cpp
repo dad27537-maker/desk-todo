@@ -334,7 +334,7 @@ bool ParseBooleanArray(JsonReader& reader, std::vector<bool>& values) {
 std::wstring JsonSerialize(const std::vector<Fence>& fences) {
     std::wostringstream os;
     os << L"{\n";
-    os << L"  \"version\": 9,\n";
+    os << L"  \"version\": 10,\n";
     os << L"  \"coordinateSpace\": \"monitorRelative96Dpi\",\n";
     os << L"  \"fences\": [\n";
     for (size_t i = 0; i < fences.size(); ++i) {
@@ -366,7 +366,12 @@ std::wstring JsonSerialize(const std::vector<Fence>& fences) {
         writeStrings(L"lastOrganizedPaths", f.lastOrganizedPaths);
         os << L"      \"zOrder\": " << f.zOrder << L",\n";
         os << L"      \"folderPath\": \"" << JsonEscape(f.folderPath) << L"\",\n";
-        os << L"      \"isMappedFolder\": " << (f.isMappedFolder ? L"true" : L"false") << L",\n";
+        // Older readers must treat physical directories as mappings or
+        // their startup migration will unpack the whole tree onto Desktop.
+        os << L"      \"isMappedFolder\": " << (f.UsesDirectory() ? L"true" : L"false") << L",\n";
+        os << L"      \"managedStorage\": " << (f.IsManaged() ? L"true" : L"false") << L",\n";
+        os << L"      \"migrationPending\": " << (f.migrationPending ? L"true" : L"false") << L",\n";
+        os << L"      \"pendingDirectory\": \"" << JsonEscape(f.pendingDirectory) << L"\",\n";
         const wchar_t* kind = f.kind == FenceKind::Game
             ? L"game"
             : (f.kind == FenceKind::Clock ? L"clock" : L"standard");
@@ -512,6 +517,12 @@ bool ParseFence(JsonReader& reader, Fence& fence) {
             if (!reader.ParseString(fence.folderPath)) return false;
         } else if (key == L"isMappedFolder") {
             if (!reader.ParseBoolean(fence.isMappedFolder)) return false;
+        } else if (key == L"managedStorage") {
+            if (!reader.ParseBoolean(fence.managedStorage)) return false;
+        } else if (key == L"migrationPending") {
+            if (!reader.ParseBoolean(fence.migrationPending)) return false;
+        } else if (key == L"pendingDirectory") {
+            if (!reader.ParseString(fence.pendingDirectory)) return false;
         } else if (key == L"kind") {
             std::wstring kind;
             if (!reader.ParseString(kind)) return false;
@@ -626,6 +637,7 @@ bool ParseFence(JsonReader& reader, Fence& fence) {
         if (!reader.Consume(L',')) return false;
     }
 
+    if (fence.managedStorage && fence.kind == FenceKind::Standard) fence.isMappedFolder = false;
     const long long right = static_cast<long long>(x) + width;
     const long long bottom = static_cast<long long>(y) + height;
     if (right < (std::numeric_limits<LONG>::min)() ||

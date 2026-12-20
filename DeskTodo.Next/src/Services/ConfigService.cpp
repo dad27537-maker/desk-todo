@@ -97,6 +97,7 @@ bool ValidFencePaths(const std::vector<Fence>& fences) {
         auto key = id;
         std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
         if (!identifiers.insert(std::move(key)).second || fence.folderPath.find(L'\0') != std::wstring::npos) return false;
+        if (fence.pendingDirectory.find(L'\0') != std::wstring::npos) return false;
         for (const auto& path : fence.memberPaths) if (path.find(L'\0') != std::wstring::npos) return false;
     }
     return true;

@@ -9,6 +9,10 @@
 #include "Services/DesktopShellService.h"
 #include "Services/FileMoveService.h"
 #include "Services/ShellIntegrationService.h"
+#include "Services/AtomicFile.h"
+#include "Services/ManagedStorage.h"
+#include <fstream>
+#include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
 #include <cwchar>
@@ -293,7 +297,198 @@ bool ResolveDesktopShortcutMirror(
 FenceManager::FenceManager() {}
 FenceManager::~FenceManager() { Shutdown(); }
 
-bool FenceManager::Initialize(HINSTANCE hInstance) {
+std::wstring FenceManager::ReadStorageRoot() {
+    const auto file = std::filesystem::path(GetAppDataPath()) / L"storage-root.dat";
+    std::ifstream input(file, std::ios::binary | std::ios::ate);
+    if (!input) return {};
+    const auto bytes = static_cast<std::streamoff>(input.tellg());
+    if (bytes <= 0 || bytes > 65534 || bytes % sizeof(wchar_t)) return {};
+    std::wstring path(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(path.data()), bytes) ||
+        path.find(L'\0') != std::wstring::npos || !std::filesystem::path(path).is_absolute()) return {};
+    return path;
+}
+
+bool FenceManager::ChooseStorageRoot(HWND owner) {
+    using namespace ManagedStorage;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IFileOpenDialog> picker;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&picker)))) return false;
+    DWORD options{};
+    picker->GetOptions(&options);
+    picker->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    picker->SetTitle(L"选择实体格子保存位置，普通格子的桌面文件将自动迁入");
+    picker->SetOkButtonLabel(L"选择位置并迁移");
+    ComPtr<IShellItem> chosen;
+    PWSTR raw{};
+    if (FAILED(picker->Show(owner)) || FAILED(picker->GetResult(&chosen)) ||
+        FAILED(chosen->GetDisplayName(SIGDN_FILESYSPATH, &raw)) || !raw) return false;
+    const auto parent = NormalizePathIdentity(raw);
+    CoTaskMemFree(raw);
+    if (!Directory(parent) || Within(parent, NormalizePathIdentity(GetUserDesktopPath())) ||
+        Within(parent, NormalizePathIdentity(GetPublicDesktopPath())) ||
+        Within(parent, NormalizePathIdentity(GetFenceRootPath())) ||
+        Within(parent, storageRoot) || std::any_of(fences.begin(), fences.end(), [&](const Fence& f) {
+            return f.UsesDirectory() && Within(parent, NormalizePathIdentity(f.folderPath));
+        })) {
+        MessageBoxW(owner, L"请选择桌面、当前收纳目录和已映射文件夹以外的可写目录。", L"实体收纳", MB_ICONWARNING);
+        return false;
+    }
+    auto root = std::filesystem::path(parent) / L"DeskTodo 收纳";
+    if (!CreateDirectoryW(root.c_str(), nullptr)) {
+        root += L" " + std::to_wstring(GetTickCount64());
+        if (!CreateDirectoryW(root.c_str(), nullptr)) {
+            MessageBoxW(owner, L"无法在所选位置新建收纳目录。", L"实体收纳", MB_ICONERROR);
+            return false;
+        }
+    }
+    const auto data = std::filesystem::path(GetAppDataPath());
+    const auto backup = data / (L"before-storage-" + std::to_wstring(GetTickCount64()) + L".json");
+    if (!SaveConfig() || !CopyFileW(GetConfigPath().c_str(), backup.c_str(), TRUE) ||
+        !AtomicFile::Write((data / L"storage-root.dat").wstring(),
+            std::string_view(reinterpret_cast<const char*>(root.c_str()), root.native().size() * sizeof(wchar_t)))) {
+        RemoveDirectoryW(root.c_str());
+        MessageBoxW(owner, L"无法备份格子配置或保存路径，未移动文件。", L"实体收纳", MB_ICONERROR);
+        return false;
+    }
+    storageRoot = root.wstring();
+    MigrateStorage(owner, true);
+    return true;
+}
+
+bool FenceManager::AdoptStorage(Fence& fence) {
+    if (fence.kind != FenceKind::Standard || fence.isMappedFolder ||
+        !ManagedStorage::Directory(storageRoot)) return false;
+    auto path = std::filesystem::path(storageRoot) / fence.id;
+    if (!CreateDirectoryW(path.c_str(), nullptr)) {
+        path += L"-" + std::to_wstring(GetTickCount64());
+        if (!CreateDirectoryW(path.c_str(), nullptr)) return false;
+    }
+    fence.folderPath = path.wstring();
+    fence.managedStorage = true;
+    return true;
+}
+
+bool FenceManager::StoreMember(Fence& fence, const std::wstring& source) {
+    namespace fs = std::filesystem;
+    const fs::path file(source), desktop(GetUserDesktopPath());
+    if (!fence.IsManaged() || desktop.empty() || !file.is_absolute() ||
+        _wcsicmp(file.parent_path().c_str(), desktop.c_str()) ||
+        file.filename().empty() || file.filename() == L".." || file.filename() == L"." ||
+        !_wcsicmp(file.filename().c_str(), L"DeskTodo 启动.lnk") ||
+        ShellIntegrationService::IsProtectedDesktopItem(file.filename().wstring())) return false;
+    for (const auto& f : fences) {
+        if (f.UsesDirectory() && ManagedStorage::Within(NormalizePathIdentity(f.folderPath), file)) return false;
+        if (&f != &fence && IsLogicalItem(f.id, source)) return false;
+    }
+    const auto target = fs::path(fence.folderPath) / file.filename();
+    if (!ManagedStorage::Transfer(file, target, desktop.parent_path() / L"DeskTodo 迁移备份")) return false;
+    const auto key = std::wstring(kLogicalOrderPrefix) + source;
+    for (auto& order : fence.itemOrder)
+        if (!_wcsicmp(order.c_str(), key.c_str())) order = file.filename().wstring();
+    for (auto& entry : fence.lastOrganizedPaths)
+        if (!_wcsicmp(entry.c_str(), source.c_str())) entry = target.wstring();
+    fence.memberPaths.erase(std::remove_if(fence.memberPaths.begin(), fence.memberPaths.end(),
+        [&](const auto& path) { return !_wcsicmp(path.c_str(), source.c_str()); }), fence.memberPaths.end());
+    DesktopShellService::ForgetPathSuppression(source);
+    return true;
+}
+
+bool FenceManager::MigrateStorage(HWND owner, bool relocate) {
+    namespace fs = std::filesystem;
+    if (!ManagedStorage::Directory(storageRoot)) return false;
+    Microsoft::WRL::ComPtr<IProgressDialog> progress;
+    if (relocate && SUCCEEDED(CoCreateInstance(CLSID_ProgressDialog, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&progress)))) {
+        progress->SetTitle(L"DeskTodo · 迁移实体格子");
+        progress->SetLine(2, storageRoot.c_str(), TRUE, nullptr);
+        progress->StartProgressDialog(owner, nullptr, PROGDLG_MODAL | PROGDLG_NOCANCEL |
+            PROGDLG_NOTIME | PROGDLG_NOMINIMIZE, nullptr);
+    }
+    size_t current = 0;
+    int skipped = 0;
+    for (auto& fence : fences) {
+        if (progress) {
+            progress->SetProgress64(current++, fences.size());
+            progress->SetLine(1, fence.title.c_str(), FALSE, nullptr);
+        }
+        if (fence.kind != FenceKind::Standard || fence.isMappedFolder) continue;
+        if (fence.IsManaged() && !relocate && !fence.migrationPending && fence.pendingDirectory.empty()) continue;
+        folderWatches.erase(fence.id);
+        const auto old = fs::path(fence.folderPath);
+        // A pre-v8 private directory can still contain stored files. Never
+        // discard those files or infer ownership from a matching filename.
+        if (!fence.IsManaged() &&
+            old == fs::path(FenceStorageService::GetDefaultFenceFolderPath(fence.id)) &&
+            ManagedStorage::Directory(old) && !FileService::ScanFolder(old.wstring()).empty()) {
+            fence.managedStorage = true;
+            fence.migrationPending = true;
+            fence.pendingDirectory = (fs::path(storageRoot) / fence.id).wstring();
+        }
+        if (fence.IsManaged() && (relocate || !fence.pendingDirectory.empty()) &&
+            old.parent_path() != fs::path(storageRoot)) {
+            const auto destination = fs::path(storageRoot) / fence.id;
+            const bool resumed = !relocate && fence.pendingDirectory == destination.wstring();
+            if (!relocate && !resumed) { ++skipped; continue; }
+            fence.pendingDirectory = destination.wstring();
+            if (!SaveConfig()) { ++skipped; break; }
+            const bool alreadyMoved = resumed && ManagedStorage::Directory(destination) &&
+                GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+            if (!alreadyMoved && (!ManagedStorage::Directory(old) ||
+                !ManagedStorage::Transfer(old, destination, old.parent_path() / L"迁移备份"))) {
+                ++skipped;
+                continue;
+            }
+            fence.folderPath = destination.wstring();
+            fence.pendingDirectory.clear();
+            for (auto& path : fence.lastOrganizedPaths)
+                if (fs::path(path).parent_path() == old) path = (destination / fs::path(path).filename()).wstring();
+        }
+        if (!fence.IsManaged()) {
+            if (!AdoptStorage(fence)) { ++skipped; continue; }
+            fence.migrationPending = true;
+        }
+        // Persist the destination and the exact list of old members before
+        // the first transfer. On restart, completed entries are recognized
+        // only inside this fence's newly allocated directory.
+        if (!SaveConfig()) { ++skipped; break; }
+        const auto members = fence.memberPaths;
+        for (const auto& path : members) {
+            const auto file = fs::path(path);
+            if (_wcsicmp(file.parent_path().c_str(), GetUserDesktopPath().c_str())) continue;
+            if (progress) progress->SetLine(3, path.c_str(), TRUE, nullptr);
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                if (GetLastError() == ERROR_FILE_NOT_FOUND && fence.migrationPending &&
+                    GetFileAttributesW((fs::path(fence.folderPath) / file.filename()).c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    const auto key = std::wstring(kLogicalOrderPrefix) + path;
+                    for (auto& order : fence.itemOrder)
+                        if (!_wcsicmp(order.c_str(), key.c_str())) order = file.filename().wstring();
+                    for (auto& undo : fence.lastOrganizedPaths)
+                        if (!_wcsicmp(undo.c_str(), path.c_str()))
+                            undo = (fs::path(fence.folderPath) / file.filename()).wstring();
+                    auto& remaining = fence.memberPaths;
+                    remaining.erase(std::remove(remaining.begin(), remaining.end(), path), remaining.end());
+                }
+                continue;
+            }
+            if (!StoreMember(fence, path)) ++skipped;
+        }
+        fence.migrationPending = false;
+        if (!SaveConfig()) { ++skipped; break; }
+    }
+    if (progress) progress->StopProgressDialog();
+    if (skipped) {
+        const auto message = L"有 " + std::to_wstring(skipped) +
+            L" 项未完成迁移。请检查占用、受保护文件、同名冲突和目录权限。原有引用或目录已保留。";
+        MessageBoxW(owner, message.c_str(), L"实体格子", MB_ICONWARNING);
+    }
+    return skipped == 0;
+}
+
+bool FenceManager::Initialize(HINSTANCE hInstance, bool handOffFiles) {
+    filesOwnedByDeskBox = handOffFiles;
     this->hInstance = hInstance;
     configWritesEnabled = false;
     configService = std::make_unique<ConfigService>();
@@ -310,7 +505,7 @@ bool FenceManager::Initialize(HINSTANCE hInstance) {
     fences = std::move(loadResult.fences);
     const int loadedVersion = loadResult.version;
     const bool recoveredConfigFromLastGood = loadResult.loadedFromLastGood;
-    const bool needsConfigUpgrade = loadedVersion < 9;
+    const bool needsConfigUpgrade = loadedVersion < 10;
     const bool needsLegacySuppressionUpgrade = loadedVersion < 8;
     configWritesEnabled = true;
     bool generatedDefaults = false;
@@ -333,8 +528,11 @@ bool FenceManager::Initialize(HINSTANCE hInstance) {
             f.folderPath = FenceStorageService::GetDefaultFenceFolderPath(f.id);
             f.isMappedFolder = false;
         }
-        FenceStorageService::EnsureFenceFolder(f.id);
-        if (f.isMappedFolder) f.title = f.folderPath;
+        // A committed directory rename may still be waiting for its config
+        // update. Recreating the old source would prevent recovery.
+        if (f.pendingDirectory.empty() && !f.UsesDirectory())
+            FenceStorageService::EnsureFenceFolder(f.id);
+        if (f.isMappedFolder && f.title.empty()) f.title = f.folderPath;
         if (f.kind == FenceKind::Game || f.kind == FenceKind::Clock) {
             f.isMappedFolder = false;
             f.searchActive = false;
@@ -381,57 +579,20 @@ bool FenceManager::Initialize(HINSTANCE hInstance) {
     const std::wstring desktopPath = GetUserDesktopPath();
     FileMoveService migrationMover;
     for (auto& fence : fences) {
-        if (fence.isMappedFolder || fence.folderPath.empty()) continue;
+        if (fence.UsesDirectory() || fence.folderPath.empty() || loadedVersion >= 9) continue;
 
         for (const auto& managed : FileService::ScanFolder(fence.folderPath)) {
             migrationMover.RemoveDesktopNameReservation(managed.fullPath);
         }
     }
 
-    // Older releases physically moved normal-fence items into the private
-    // Fences directory. Migrate each conflict-free item back to its real
-    // Desktop path and retain only logical membership. This makes the path
-    // visible in an ordinary File Explorer window opened to Desktop while the
-    // desktop Shell view itself is filtered to avoid a duplicate icon.
-    //
-    // A real same-name target or a failed move is never overwritten: the
-    // private copy remains untouched and migration is retried on a later start.
-    bool migratedLegacyStoredItems = false;
+    // Physical members stay in their directories across exit and restart.
     bool recoveredLegacyFiles = false;
-    if (!desktopPath.empty()) {
-        for (auto& fence : fences) {
-            if (fence.isMappedFolder || fence.folderPath.empty()) continue;
-            const auto storedItems = FileService::ScanFolder(fence.folderPath);
-            for (const auto& storedItem : storedItems) {
-                const std::wstring desktopTarget =
-                    (std::filesystem::path(desktopPath) /
-                     std::filesystem::path(storedItem.fullPath).filename()).wstring();
-                if (std::filesystem::exists(desktopTarget)) continue;
-
-                std::wstring movedPath;
-                if (migrationMover.MoveToDirectory(
-                        storedItem.fullPath, desktopPath, false,
-                        &movedPath, false) != FileMoveResult::Success ||
-                    movedPath.empty()) {
-                    continue;
-                }
-                if (std::none_of(
-                        fence.memberPaths.begin(), fence.memberPaths.end(),
-                        [&](const std::wstring& memberPath) {
-                            return SameMemberPath(memberPath, movedPath);
-                        })) {
-                    fence.memberPaths.push_back(
-                        NormalizeMemberPath(movedPath));
-                }
-                migratedLegacyStoredItems = true;
-            }
-        }
-    }
 
     // A previous physical-storage build could move a desktop item between
     // known Desktop roots while retaining its old logical path. Repair only
     // an unambiguous same-name match; never guess across arbitrary folders.
-    if (!desktopPath.empty()) {
+    if (loadedVersion < 9 && !desktopPath.empty()) {
         const std::wstring publicDesktopPath = GetPublicDesktopPath();
         for (auto& fence : fences) {
             if (fence.isMappedFolder) continue;
@@ -499,7 +660,7 @@ bool FenceManager::Initialize(HINSTANCE hInstance) {
     }
 
     for (auto& fence : fences) {
-        if (fence.isMappedFolder || fence.folderPath.empty()) continue;
+        if (loadedVersion >= 9 || fence.UsesDirectory() || fence.folderPath.empty()) continue;
         for (size_t index = 0; index < fence.itemOrder.size(); ++index) {
             const std::wstring& itemName = fence.itemOrder[index];
             if (itemName.rfind(kLogicalOrderPrefix, 0) == 0) continue;
@@ -651,13 +812,57 @@ bool FenceManager::Initialize(HINSTANCE hInstance) {
         migratedMonitorPlacements = true;
     }
 
+    storageRoot = ReadStorageRoot();
+    const auto fileFence = [](const Fence& f) { return f.kind == FenceKind::Standard; };
+    if (filesOwnedByDeskBox && std::any_of(fences.begin(), fences.end(), fileFence)) {
+        // Commit the handoff before the native watcher/renderer sees a file path.
+        const auto pending = GetAppDataPath() + L"\\file-widgets.pending.json";
+        const auto failImport = [&]() {
+            configWritesEnabled = false;
+            MessageBoxW(nullptr, L"格子迁移未完成。请检查保存位置和写入权限，重新启动后继续。原配置和未迁移的文件已保留。",
+                L"DeskTodo", MB_ICONWARNING);
+            return false;
+        };
+        if (GetFileAttributesW(pending.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (!storageRoot.empty()) {
+                MigrateStorage(nullptr, false);
+            } else if (std::any_of(fences.begin(), fences.end(), [](const Fence& f) {
+                return f.kind == FenceKind::Standard && !f.UsesDirectory();
+            }) && !ChooseStorageRoot(nullptr)) return failImport();
+            for (auto& fence : fences) {
+                if (!fileFence(fence)) continue;
+                if (!fence.UsesDirectory() || fence.folderPath.empty() ||
+                    !fence.pendingDirectory.empty() || fence.migrationPending) return failImport();
+                // External references stay at their original paths.
+                if (!fence.IsManaged()) continue;
+                const auto remaining = fence.memberPaths;
+                for (const auto& path : remaining) {
+                    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+                    std::wstring shortcut;
+                    if (!ManagedStorage::Directory(fence.folderPath) ||
+                        !ShellIntegrationService::CreateItemShortcut(path, fence.folderPath, &shortcut))
+                        return failImport();
+                    auto& members = fence.memberPaths;
+                    members.erase(std::remove(members.begin(), members.end(), path), members.end());
+                    for (auto& entry : fence.itemOrder)
+                        if (entry == std::wstring(kLogicalOrderPrefix) + path)
+                            entry = std::filesystem::path(shortcut).filename().wstring();
+                    if (!SaveConfig()) return failImport();
+                }
+            }
+            const auto temporary = pending + L".tmp";
+            if (!SaveConfig() || !CopyFileW(GetConfigPath().c_str(), temporary.c_str(), FALSE) ||
+                !MoveFileExW(temporary.c_str(), pending.c_str(), MOVEFILE_WRITE_THROUGH)) return failImport();
+        }
+        fences.erase(std::remove_if(fences.begin(), fences.end(), fileFence), fences.end());
+        if (!SaveConfig()) return failImport();
+    }
     RefreshAllFenceItems();
     for (const auto& fence : fences) {
         SyncLogicalDesktopPositions(fence.id);
     }
     if (generatedDefaults || migratedMonitorPlacements ||
         migratedDesktopOrigins || recoveredLegacyFiles ||
-        migratedLegacyStoredItems ||
         needsConfigUpgrade || recoveredConfigFromLastGood ||
         removedProtectedShortcut) {
         configService->SaveFences(fences);
@@ -683,11 +888,8 @@ void FenceManager::Shutdown() {
 bool FenceManager::ReleaseFenceItemsToDesktop() {
     bool success = true;
     for (const auto& fence : fences) {
-        if (fence.isMappedFolder) continue;
-        // Normal fences are logical groups. Releasing them only restores the
-        // native desktop representation for members that originally came from
-        // the desktop; it must never move files from the private Fences
-        // directory (or any other source directory) as a side effect.
+        if (filesOwnedByDeskBox && fence.kind == FenceKind::Standard) continue;
+        if (fence.isMappedFolder || fence.memberPaths.empty()) continue;
         if (!RestoreLogicalDesktopItems(fence.id, true)) success = false;
     }
     return success;
@@ -785,7 +987,8 @@ bool FenceManager::AddLogicalItem(const std::wstring& fenceId,
         // its view during a drop; DesktopShellService keeps the suppression
         // request and reconciles the replacement view without rejecting the
         // user's drag.
-        if (!DesktopShellService::SetPathSuppressedOnDesktop(
+        if (!DesktopShellService::IsPathSuppressedOnDesktop(desktopRepresentation) &&
+            !DesktopShellService::SetPathSuppressedOnDesktop(
                 desktopRepresentation, true)) {
             return false;
         }
@@ -793,14 +996,18 @@ bool FenceManager::AddLogicalItem(const std::wstring& fenceId,
 
     // A path belongs to at most one fence. Moving between fences only changes
     // membership; the file itself is never renamed or relocated.
+    std::vector<std::wstring> affectedSources;
     for (auto& fence : fences) {
         if (fence.isMappedFolder) continue;
+        const auto before = fence.memberPaths.size();
         auto& history = fence.lastOrganizedPaths;
         history.erase(std::remove_if(history.begin(), history.end(),
             [&](const auto& path) { return _wcsicmp(path.c_str(), normalized.c_str()) == 0; }), history.end());
         fence.memberPaths.erase(std::remove_if(fence.memberPaths.begin(), fence.memberPaths.end(),
             [&](const std::wstring& path) { return SameMemberPath(path, normalized); }),
             fence.memberPaths.end());
+        if (!deferCommit && fence.id != fenceId && before != fence.memberPaths.size())
+            affectedSources.push_back(fence.id);
     }
     target = GetFenceById(fenceId);
     if (!target) return false;
@@ -853,8 +1060,8 @@ bool FenceManager::AddLogicalItem(const std::wstring& fenceId,
         }
     }
     if (!deferCommit) {
-        RefreshAllFenceItems();
-        SyncLogicalDesktopPositions(fenceId);
+        for (const auto& id : affectedSources) RefreshFenceItems(id, false);
+        RefreshFenceItems(fenceId, false);
         SaveConfig();
     }
     return true;
@@ -1159,17 +1366,36 @@ std::wstring FenceManager::CreateFenceId() const {
     return id;
 }
 
+Fence* FenceManager::CreateStorageFenceAt(POINT point, const std::wstring& directory) {
+    if (filesOwnedByDeskBox) return nullptr;
+    // Keep managed folders outside the legacy Fences root. Store the real
+    // path as a mapping so old versions can open it without migrating it.
+    if (!configWritesEnabled || directory.empty() || !CreateDirectoryW(directory.c_str(), nullptr))
+        return nullptr;
+    auto* created = AppendFenceAt(point, directory, directory, true);
+    if (SaveConfig()) return created;
+    fences.pop_back();
+    RemoveDirectoryW(directory.c_str()); // Only succeeds while still empty.
+    return nullptr;
+}
+
 Fence* FenceManager::CreateFenceAt(POINT point, const std::wstring& title,
                                    const std::wstring& folderPath, bool mappedFolder) {
+    if (filesOwnedByDeskBox) return nullptr;
     auto* fence = AppendFenceAt(point, title, folderPath, mappedFolder);
+    if (!mappedFolder && !storageRoot.empty() && !fence->IsManaged()) {
+        fences.pop_back();
+        return nullptr;
+    }
     RefreshFenceItems(fence->id);
     SaveConfig();
     return fence;
 }
 
 Fence* FenceManager::AppendFenceAt(POINT point, const std::wstring& title,
-                                   const std::wstring& folderPath, bool mappedFolder) {
+                                   const std::wstring& folderPath, bool mappedFolder, FenceKind kind) {
     Fence fence;
+    fence.kind = kind;
     fence.id = CreateFenceId();
     fence.title = title.empty() ? L"新建格子" : title;
     fence.rect = { point.x - 180, point.y - 18, point.x + 180, point.y + 222 };
@@ -1183,6 +1409,7 @@ Fence* FenceManager::AppendFenceAt(POINT point, const std::wstring& title,
     if (fence.folderPath.empty()) {
         fence.folderPath = FenceStorageService::GetDefaultFenceFolderPath(fence.id);
         FenceStorageService::EnsureFenceFolder(fence.id);
+        if (!storageRoot.empty()) AdoptStorage(fence);
     }
     MonitorService::ApplyFenceBounds(fence.rect);
     fences.push_back(std::move(fence));
@@ -1191,10 +1418,11 @@ Fence* FenceManager::AppendFenceAt(POINT point, const std::wstring& title,
 }
 
 Fence* FenceManager::CreateGameFenceAt(POINT point, const std::wstring& title) {
-    Fence* fence = CreateFenceAt(
-        point, title.empty() ? L"\u6e38\u620f" : title);
+    Fence* fence = AppendFenceAt(point, title.empty() ? L"\u6e38\u620f" : title,
+        L"", false, FenceKind::Game);
     if (!fence) return nullptr;
     fence->kind = FenceKind::Game;
+    fence->managedStorage = false;
     fence->color = RGB(75, 78, 84);
     fence->opacity = 0.68f;
     fence->viewMode = FenceViewMode::Icon;
@@ -1216,10 +1444,11 @@ Fence* FenceManager::CreateGameFenceAt(POINT point, const std::wstring& title) {
 }
 
 Fence* FenceManager::CreateClockFenceAt(POINT point, const std::wstring& title) {
-    Fence* fence = CreateFenceAt(
-        point, title.empty() ? L"\u65f6\u95f4" : title);
+    Fence* fence = AppendFenceAt(point, title.empty() ? L"\u65f6\u95f4" : title,
+        L"", false, FenceKind::Clock);
     if (!fence) return nullptr;
     fence->kind = FenceKind::Clock;
+    fence->managedStorage = false;
     fence->color = RGB(238, 232, 234);
     fence->opacity = 0.82f;
     fence->viewMode = FenceViewMode::Icon;
@@ -1368,43 +1597,103 @@ bool FenceManager::RestoreLayout(const std::wstring& backupPath) {
     std::vector<Fence> restoredFences;
     std::vector<DesktopPositionRecord> desktopSnapshot;
     if (!configService->RestoreLayout(backupPath, restoredFences, desktopSnapshot)) return false;
-
-    std::vector<std::wstring> searchDirectories{ GetUserDesktopPath() };
-    for (const auto& fence : fences) searchDirectories.push_back(fence.folderPath);
-    for (const auto& fence : restoredFences) searchDirectories.push_back(fence.folderPath);
-
-    auto findByName = [&](const std::wstring& name, const std::wstring& excludedPath) {
-        for (const auto& directory : searchDirectories) {
-            if (directory.empty()) continue;
-            const std::wstring candidate = (std::filesystem::path(directory) / name).wstring();
-            if (_wcsicmp(candidate.c_str(), excludedPath.c_str()) != 0 &&
-                std::filesystem::exists(candidate)) return candidate;
+    if (filesOwnedByDeskBox) {
+        // File layout snapshots belong to DeskBox.
+        restoredFences.erase(std::remove_if(restoredFences.begin(), restoredFences.end(),
+            [](const Fence& f) { return f.kind == FenceKind::Standard; }), restoredFences.end());
+    }
+    for (auto& restored : restoredFences) {
+        // A layout import cannot resume a transfer from another machine.
+        restored.pendingDirectory.clear();
+        restored.migrationPending = false;
+        if (restored.IsManaged() &&
+            !ManagedStorage::Within(NormalizePathIdentity(restored.folderPath), storageRoot)) {
+            const auto* current = GetFenceById(restored.id);
+            if (!current || !current->IsManaged()) {
+                restored.managedStorage = false;
+                restored.isMappedFolder = !restored.folderPath.empty();
+            }
         }
-        return std::wstring{};
-    };
-
-    FileMoveService mover;
-    for (const auto& record : desktopSnapshot) {
-        if (std::filesystem::exists(record.path)) continue;
-        const std::wstring name = std::filesystem::path(record.path).filename().wstring();
-        const std::wstring source = findByName(name, record.path);
-        if (source.empty()) continue;
-        std::wstring movedPath;
-        mover.MoveToDirectory(source, std::filesystem::path(record.path).parent_path().wstring(),
-                              false, &movedPath);
     }
 
-    for (const auto& fence : restoredFences) {
-        if (fence.isMappedFolder || !fence.memberPaths.empty()) continue;
-        FenceStorageService::EnsureFenceFolder(fence.id);
-        for (const auto& itemName : fence.itemOrder) {
-            const std::wstring target =
-                (std::filesystem::path(fence.folderPath) / itemName).wstring();
-            if (std::filesystem::exists(target)) continue;
-            const std::wstring source = findByName(itemName, target);
+    if (!filesOwnedByDeskBox) {
+        // Keep the current physical folder when restoring a pre-migration
+        // layout, or when storage has moved since the backup. Mapped folders
+        // are never candidates for a filename-only recovery.
+        const auto desktop = GetUserDesktopPath();
+        std::vector<std::wstring> searchDirectories{ desktop };
+        for (const auto& current : fences) {
+            if (!current.IsManaged()) continue;
+            searchDirectories.push_back(current.folderPath);
+            for (auto& restored : restoredFences) {
+                if (restored.id != current.id || restored.kind != FenceKind::Standard || restored.isMappedFolder)
+                    continue;
+                restored.managedStorage = true;
+                restored.migrationPending = false;
+                restored.pendingDirectory.clear();
+                restored.folderPath = current.folderPath;
+                for (auto it = restored.memberPaths.begin(); it != restored.memberPaths.end();) {
+                    const auto old = std::filesystem::path(*it);
+                    const auto stored = std::filesystem::path(current.folderPath) / old.filename();
+                    if (_wcsicmp(old.parent_path().c_str(), desktop.c_str()) ||
+                        GetFileAttributesW(stored.c_str()) == INVALID_FILE_ATTRIBUTES) { ++it; continue; }
+                    for (auto& key : restored.itemOrder)
+                        if (!_wcsicmp(key.c_str(), (std::wstring(kLogicalOrderPrefix) + *it).c_str()))
+                            key = old.filename().wstring();
+                    for (auto& history : restored.lastOrganizedPaths)
+                        if (!_wcsicmp(history.c_str(), it->c_str())) history = stored.wstring();
+                    it = restored.memberPaths.erase(it);
+                }
+            }
+        }
+
+        auto findByName = [&](const std::wstring& name, const std::wstring& excludedPath) {
+            std::wstring match;
+            if (name.empty() || name == L"." || name == L".." ||
+                name.find_first_of(L"/\\:") != std::wstring::npos) return match;
+            for (const auto& directory : searchDirectories) {
+                if (directory.empty()) continue;
+                const std::wstring candidate = (std::filesystem::path(directory) / name).wstring();
+                if (_wcsicmp(candidate.c_str(), excludedPath.c_str()) != 0 &&
+                    GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    if (!match.empty()) return std::wstring{};
+                    match = candidate;
+                }
+            }
+            return match;
+        };
+
+        FileMoveService mover;
+        for (const auto& record : desktopSnapshot) {
+            if (_wcsicmp(std::filesystem::path(record.path).parent_path().c_str(), desktop.c_str())) continue;
+            if (std::filesystem::exists(record.path)) continue;
+            const std::wstring name = std::filesystem::path(record.path).filename().wstring();
+            if (std::any_of(restoredFences.begin(), restoredFences.end(), [&](const Fence& f) {
+                return f.IsManaged() && std::any_of(f.itemOrder.begin(), f.itemOrder.end(),
+                    [&](const auto& key) { return !_wcsicmp(key.c_str(), name.c_str()); });
+            })) continue;
+            const std::wstring source = findByName(name, record.path);
             if (source.empty()) continue;
             std::wstring movedPath;
-            mover.MoveToDirectory(source, fence.folderPath, false, &movedPath);
+            mover.MoveToDirectory(source, std::filesystem::path(record.path).parent_path().wstring(),
+                                  false, &movedPath);
+        }
+
+        for (const auto& fence : restoredFences) {
+            if (!fence.IsManaged() || !ManagedStorage::Directory(fence.folderPath) ||
+                !ManagedStorage::Within(fence.folderPath, storageRoot)) continue;
+            FenceStorageService::EnsureFenceFolder(fence.id);
+            for (const auto& itemName : fence.itemOrder) {
+                if (itemName.empty() || itemName == L"." || itemName == L".." ||
+                    itemName.find_first_of(L"/\\:") != std::wstring::npos) continue;
+                const std::wstring target =
+                    (std::filesystem::path(fence.folderPath) / itemName).wstring();
+                if (std::filesystem::exists(target)) continue;
+                const std::wstring source = findByName(itemName, target);
+                if (source.empty()) continue;
+                std::wstring movedPath;
+                mover.MoveToDirectory(source, fence.folderPath, false, &movedPath);
+            }
         }
     }
 
@@ -1422,8 +1711,9 @@ bool FenceManager::RestoreLayout(const std::wstring& backupPath) {
     std::sort(fences.begin(), fences.end(),
         [](const Fence& a, const Fence& b) { return a.zOrder < b.zOrder; });
     ApplyDisplayTopology(MonitorService::CaptureTopology());
+    if (!filesOwnedByDeskBox && !storageRoot.empty()) MigrateStorage(nullptr, false);
     RefreshAllFenceItems();
-    SaveConfig();
+    if (!SaveConfig()) return false;
     std::vector<std::pair<std::wstring, POINT>> positions;
     for (const auto& record : desktopSnapshot) {
         if (std::filesystem::exists(record.path)) {
@@ -1627,7 +1917,7 @@ bool FenceManager::ReorderItemAtPoint(const std::wstring& fenceId, const std::ws
 bool FenceManager::InsertMappedDrop(const std::wstring& fenceId, const std::wstring& path,
                                     POINT point, std::wstring& previous) {
     auto* fence = GetFenceById(fenceId);
-    if (!fence || !fence->isMappedFolder) return false;
+    if (!fence || !fence->UsesDirectory()) return false;
     int index = GridLayoutService::GetItemInsertionIndex(point, fence->items, fence->viewMode);
     if (!previous.empty()) {
         // Files finish one by one. Continue after the previous successful
@@ -1805,6 +2095,7 @@ bool FenceManager::PlanDesktopOrganization(std::vector<DesktopOrganizeGroup>& gr
 }
 
 int FenceManager::ApplyDesktopOrganization(const std::vector<DesktopOrganizeGroup>& groups) {
+    if (filesOwnedByDeskBox) return 0;
     const auto desktop = std::filesystem::path(GetUserDesktopPath()).lexically_normal();
     if (desktop.empty() || !configWritesEnabled) return -1;
     auto assigned = AssignedDesktopPaths(fences);
@@ -1836,6 +2127,13 @@ int FenceManager::ApplyDesktopOrganization(const std::vector<DesktopOrganizeGrou
                 target = AppendFenceAt(NextCategoryPosition(fences), group.category, L"", false);
                 target->organizeCategory = group.category;
             }
+            if (!storageRoot.empty() && !target->IsManaged()) continue;
+            if (target->IsManaged()) {
+                if (!ManagedStorage::Directory(target->folderPath) ||
+                    GetFileAttributesW((std::filesystem::path(target->folderPath) /
+                        std::filesystem::path(path).filename()).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+                target->migrationPending = true;
+            }
             POINT origin{LONG_MIN, LONG_MIN};
             if (!synthetic && !DesktopShellService::GetPathPositionOnDesktop(path, origin))
                 origin = {LONG_MIN, LONG_MIN};
@@ -1850,14 +2148,34 @@ int FenceManager::ApplyDesktopOrganization(const std::vector<DesktopOrganizeGrou
         }
     }
     // Keep Explorer untouched until the complete batch and undo record are durable.
-    if (!organized) return 0;
+    if (!organized) { fences = std::move(previous); return 0; }
     if (!SaveConfig()) {
         fences = std::move(previous);
         return -1;
     }
-    for (const auto& fence : fences) {
-        if (!fence.lastOrganizedPaths.empty()) RefreshFenceItems(fence.id);
+    for (auto& fence : fences) {
+        if (fence.lastOrganizedPaths.empty()) continue;
+        if (fence.IsManaged()) {
+            const auto plan = fence.lastOrganizedPaths;
+            for (const auto& path : plan) {
+                if (StoreMember(fence, path)) continue;
+                --organized;
+                auto erasePath = [&](auto& paths) {
+                    paths.erase(std::remove(paths.begin(), paths.end(), path), paths.end());
+                };
+                erasePath(fence.memberPaths);
+                erasePath(fence.lastOrganizedPaths);
+            }
+            fence.migrationPending = false;
+        }
+        RefreshFenceItems(fence.id);
     }
+    if (!organized) {
+        for (auto& fence : fences)
+            for (const auto& old : previous)
+                if (old.id == fence.id) fence.lastOrganizedPaths = old.lastOrganizedPaths;
+    }
+    SaveConfig();
     return organized;
 }
 
@@ -1875,7 +2193,28 @@ int FenceManager::UndoLastOrganization() {
         for (const auto& path : fence.lastOrganizedPaths) batch.emplace_back(fence.id, path);
     }
     for (const auto& [id, path] : batch) {
-        if (IsLogicalItem(id, path) && RemoveLogicalItem(id, path)) ++restored;
+        if (IsLogicalItem(id, path)) {
+            if (RemoveLogicalItem(id, path)) ++restored;
+            continue;
+        }
+        auto* fence = GetFenceById(id);
+        const auto file = std::filesystem::path(path);
+        const auto desktop = GetUserDesktopPath();
+        POINT point{};
+        if (!fence || !fence->IsManaged() || desktop.empty() || file.filename().empty() ||
+            file.filename() == L"." || file.filename() == L".." ||
+            _wcsicmp(file.parent_path().c_str(), fence->folderPath.c_str())) continue;
+        const auto origin = ResolveItemDesktopOrigin(id, path, MonitorService::CaptureTopology(), point);
+        if (origin == DesktopOriginResolution::Offline) continue;
+        const auto target = std::filesystem::path(desktop) / file.filename();
+        if (!ManagedStorage::Transfer(file, target, file.parent_path().parent_path() / L"迁移备份")) continue;
+        if (!UsesSyntheticDesktopForTests() && origin == DesktopOriginResolution::Online)
+            DesktopShellService::RestorePathToDesktopPosition(target.wstring(), point);
+        auto& history = fence->lastOrganizedPaths;
+        history.erase(std::remove(history.begin(), history.end(), path), history.end());
+        RefreshFenceItems(id);
+        SaveConfig();
+        ++restored;
     }
     return restored;
 }
@@ -1928,25 +2267,72 @@ struct FenceManager::FolderWatch {
     }
 };
 
+void FenceManager::CommitMappedMove(const std::wstring& source, const std::wstring& destination) {
+    if (source.empty() || destination.empty() || SameMemberPath(source, destination)) return;
+    const auto from = std::filesystem::path(source).parent_path().lexically_normal();
+    const auto to = std::filesystem::path(destination).parent_path().lexically_normal();
+    DesktopItem arrived;
+    const bool described = FileService::DescribePath(destination, arrived, true);
+    for (auto& fence : fences) {
+        if (!fence.UsesDirectory()) continue;
+        auto folder = std::filesystem::path(fence.folderPath).lexically_normal();
+        if (folder.filename().empty()) folder = folder.parent_path();
+        const bool outgoing = _wcsicmp(folder.c_str(), from.c_str()) == 0;
+        const bool incoming = _wcsicmp(folder.c_str(), to.c_str()) == 0;
+        if (!incoming && !outgoing) continue;
+        // A worker that began before the move must never publish its stale
+        // snapshot after this commit. Every alias of the same folder updates.
+        folderWatches.erase(fence.id);
+        auto& items = fence.items;
+        if (outgoing) {
+            auto& undo = fence.lastOrganizedPaths;
+            undo.erase(std::remove_if(undo.begin(), undo.end(), [&](const auto& entry) {
+                return !_wcsicmp(entry.c_str(), source.c_str());
+            }), undo.end());
+            items.erase(std::remove_if(items.begin(), items.end(), [&](const auto& item) {
+                return _wcsicmp(item.fullPath.c_str(), source.c_str()) == 0;
+            }), items.end());
+        }
+        if (incoming && described) {
+            const auto it = std::find_if(items.begin(), items.end(), [&](const auto& item) {
+                return _wcsicmp(item.fullPath.c_str(), destination.c_str()) == 0;
+            });
+            if (it == items.end()) items.push_back(arrived);
+            else *it = arrived;
+        }
+        LayoutFenceItems(fence.id);
+        SyncItemOrder(fence);
+    }
+}
+
 bool FenceManager::PollMappedFolders() {
     for (auto it = folderWatches.begin(); it != folderWatches.end();) {
         auto* fence = GetFenceById(it->first);
-        if (!fence || !fence->isMappedFolder || fence->folderPath != it->second->path)
+        if (!fence || !fence->UsesDirectory() || fence->folderPath != it->second->path)
             it = folderWatches.erase(it);
         else ++it;
     }
     bool changed = false;
     const auto now = GetTickCount64();
     for (auto& fence : fences) {
-        if (!fence.isMappedFolder || fence.folderPath.empty() || !fence.monitorOnline) continue;
+        if (!fence.UsesDirectory() || fence.folderPath.empty() || !fence.monitorOnline) continue;
         auto& watch = folderWatches[fence.id];
         if (!watch) {
             watch = std::make_shared<FolderWatch>();
             watch->path = fence.folderPath;
         }
         if (watch->busy) continue;
+        // A notification received while the scan was in flight invalidates
+        // the result. Consume the signal below and rescan before publishing.
+        const DWORD status = watch->notification == INVALID_HANDLE_VALUE
+            ? WAIT_FAILED : WaitForSingleObject(watch->notification, 0);
+        if (watch->ready && status == WAIT_OBJECT_0) {
+            watch->ready = false;
+            watch->snapshot.clear();
+        }
         if (watch->ready) {
             watch->ready = false;
+            if (fence.IsManaged()) AppendReferences(fence, watch->snapshot);
             // An unchanged retry on an unsupported share must not clear
             // selection, hover or a manually sorted order.
             std::set<std::pair<std::wstring, bool>> entries;
@@ -1960,9 +2346,8 @@ bool FenceManager::PollMappedFolders() {
                 changed = true;
             } else watch->snapshot.clear();
         }
-        if (now < watch->retryAt) continue;
+        if (now < watch->retryAt && status != WAIT_OBJECT_0) continue;
         if (watch->notification != INVALID_HANDLE_VALUE) {
-            const DWORD status = WaitForSingleObject(watch->notification, 0);
             if (status == WAIT_TIMEOUT && now < watch->renewAt) continue;
             // Periodically reopen in case the watched directory itself was replaced.
             if (status != WAIT_OBJECT_0 || !FindNextChangeNotification(watch->notification))
@@ -1996,10 +2381,7 @@ void FenceManager::RefreshFenceItems(
     }
 
     std::vector<DesktopItem> scanned;
-    // A mapped fence is an explicit directory view. A normal fence is a
-    // logical group and must never scan or adopt files from its private
-    // storage directory; memberPaths is its only persistent source of truth.
-    if (fence->isMappedFolder && !fence->folderPath.empty() &&
+    if (fence->UsesDirectory() && !fence->folderPath.empty() &&
         fence->kind != FenceKind::Game) {
         folderWatches.erase(fenceId);
         if (!FileService::TryScanFolder(fence->folderPath, scanned)) {
@@ -2008,8 +2390,13 @@ void FenceManager::RefreshFenceItems(
             return;
         }
     }
-    if (!fence->isMappedFolder) {
-        for (const auto& memberPath : fence->memberPaths) {
+    if (!fence->isMappedFolder) AppendReferences(*fence, scanned);
+    ApplyScannedItems(*fence, std::move(scanned));
+    if (syncDesktop) SyncLogicalDesktopPositions(fenceId);
+}
+
+void FenceManager::AppendReferences(const Fence& fence, std::vector<DesktopItem>& scanned) {
+        for (const auto& memberPath : fence.memberPaths) {
             DesktopItem item;
             if (!FileService::DescribePath(memberPath, item, true)) continue;
             const bool duplicate = std::any_of(scanned.begin(), scanned.end(),
@@ -2018,13 +2405,18 @@ void FenceManager::RefreshFenceItems(
                 });
             if (!duplicate) scanned.push_back(std::move(item));
         }
-    }
-    ApplyScannedItems(*fence, std::move(scanned));
-    if (syncDesktop) SyncLogicalDesktopPositions(fenceId);
 }
 
 void FenceManager::ApplyScannedItems(Fence& current, std::vector<DesktopItem> scanned) {
     auto* fence = &current;
+    if (current.IsManaged()) {
+        auto& history = current.lastOrganizedPaths;
+        history.erase(std::remove_if(history.begin(), history.end(), [&](const auto& path) {
+            return std::none_of(scanned.begin(), scanned.end(), [&](const auto& item) {
+                return !_wcsicmp(item.fullPath.c_str(), path.c_str());
+            });
+        }), history.end());
+    }
     std::vector<DesktopItem> ordered;
     ordered.reserve(scanned.size());
 

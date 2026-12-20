@@ -6,6 +6,7 @@
 #include <commdlg.h>
 #include <dlgs.h>
 #include <objbase.h>
+#include <psapi.h>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -71,6 +72,112 @@ struct ScreenshotOcrTestAccess {
         } else SendMessageW(tool.captureWindow_,WM_KEYDOWN,'T',0);
     }
     static void Cancel(ScreenshotTool& tool) { tool.CancelCapture(); }
+    static void CheckPropertyClicks() {
+        ScreenshotTool tool(GetModuleHandleW(nullptr));
+        Prepare(tool, {0,0,1200,800});
+        tool.selection_ = {40,40,740,440};
+        const RECT screen = tool.ToolbarScreen();
+        const auto bar = CaptureToolbar::Build(tool.selection_, screen);
+        auto click = [&](RECT r) {
+            const LONG x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+            Mouse(tool, WM_LBUTTONDOWN, x,y);
+            Mouse(tool, WM_LBUTTONUP, x,y);
+        };
+        for (int i = 0; i < 4; ++i) {
+            click(bar.buttons[i]);
+            Require(tool.activeTool_ == ToolbarActions[i], "annotation toolbar hit");
+            const auto props = CaptureToolbar::BuildProperty(bar, screen, i == 3);
+            click(props.widthButtons[i]);
+            click(props.colorButtons[i+1]);
+            if (i == 3) click(props.fontButton);
+        }
+        Require(tool.rectangleWidth_ == 2 && tool.arrowWidth_ == 4 && tool.penWidth_ == 6 &&
+                tool.textSize_ == 32 && tool.textFontIndex_ == 1, "tool-specific widths and font");
+        Require(tool.rectangleColor_ == RGB(220,55,55) && tool.arrowColor_ == RGB(236,181,48) &&
+                tool.penColor_ == RGB(59,166,97) && tool.textColor_ == RGB(55,145,220),
+                "tool-specific colors");
+        Require(tool.marks_.empty(), "toolbar clicks did not annotate the selection");
+        Cancel(tool);
+    }
+    static void CheckHoverRepaint() {
+        ScreenshotTool tool(GetModuleHandleW(nullptr));
+        Prepare(tool, {0,0,1200,800});
+        tool.selection_ = {50,50,1100,660};
+        HDC dc = CreateCompatibleDC(nullptr);
+        auto old = SelectObject(dc, tool.screenBitmap_);
+        PatBlt(dc, 0, 0, 1200, 800, WHITENESS);
+        HDC screen = GetDC(nullptr);
+        auto bitmap = CreateCompatibleBitmap(screen, 1200, 800);
+        ReleaseDC(nullptr, screen);
+        SelectObject(dc, bitmap);
+        Mouse(tool, WM_MOUSEMOVE, 200,300);
+        tool.PaintCapture(dc);
+        auto before = GetPixel(dc, 260,260);
+        Mouse(tool, WM_MOUSEMOVE, 550,310);
+        IntersectClipRect(dc, 220,100,810,300);
+        tool.PaintCapture(dc);
+        SelectClipRgn(dc, nullptr);
+        Require(before != RGB(255,255,255) && GetPixel(dc,260,260) == RGB(255,255,255) &&
+                GetPixel(dc,620,270) != RGB(255,255,255), "magnifier moves without stale pixels");
+        Mouse(tool, WM_MOUSEMOVE, 880,420);
+        tool.PaintCapture(dc);
+        Require(GetPixel(dc,940,380) != RGB(255,255,255), "full repaint after partial clip");
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        Cancel(tool);
+    }
+    static void ToolbarBenchmark() {
+        ScreenshotTool tool(GetModuleHandleW(nullptr));
+        Prepare(tool, {0,0,1200,800});
+        tool.selection_ = {40,40,740,440};
+        tool.activeTool_ = CaptureAction::Text;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HDC screen = GetDC(nullptr);
+        auto bitmap = CreateCompatibleBitmap(screen, 740, 180);
+        ReleaseDC(nullptr, screen);
+        auto old = SelectObject(dc, bitmap);
+        SetViewportOrgEx(dc, -40, -390, nullptr);
+        auto draw = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                tool.hoveredHintAction_ = ToolbarActions[i % ToolbarActions.size()];
+                tool.PaintCaptureToolbar(dc);
+            }
+            GdiFlush();
+        };
+        auto memory = [] {
+            PROCESS_MEMORY_COUNTERS_EX data{};
+            Require(GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&data),
+                sizeof(data)) != FALSE, "private bytes");
+            return static_cast<long long>(data.PrivateUsage / 1024);
+        };
+        auto cpu = [] {
+            FILETIME created{}, exited{}, kernel{}, user{};
+            GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+            return (static_cast<ULONGLONG>(kernel.dwHighDateTime) << 32) + kernel.dwLowDateTime
+                + (static_cast<ULONGLONG>(user.dwHighDateTime) << 32) + user.dwLowDateTime;
+        };
+        draw(150);
+        auto handles = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        auto kb = memory();
+        auto start = cpu();
+        draw(1500);
+        auto elapsed = cpu() - start;
+        auto delta = memory() - kb;
+        auto after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        std::cout << "1500 draws CPU ms=" << elapsed/10000.0 << " private KB=" << kb
+                  << " delta KB=" << delta << " GDI=" << handles << " -> " << after << std::endl;
+        Require(after <= handles, "toolbar leaked GDI objects");
+        RECT area{40,390,780,570};
+        FillRect(dc, &area, GetSysColorBrush(COLOR_APPWORKSPACE));
+        tool.hoveredHintAction_ = CaptureAction::Text;
+        tool.PaintCaptureToolbar(dc);
+        SelectObject(dc, old);
+        Require(tool.SavePng(bitmap, L"toolbar.png"), "toolbar preview");
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        Cancel(tool);
+    }
     static bool Pending(ScreenshotTool& tool) { return tool.ocrWork_ != nullptr; }
     static void Mouse(ScreenshotTool& tool, UINT message, LONG x, LONG y) {
         SendMessageW(tool.captureWindow_, message, 0,
@@ -294,14 +401,21 @@ struct ScreenshotOcrTestAccess {
     }
 };
 
-int main() {
+int main(int argc, char** argv) {
     try {
         Require(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize COM for PNG save");
+        if (argc == 2 && std::string(argv[1]) == "--ui-bench") {
+            ScreenshotOcrTestAccess::ToolbarBenchmark();
+            CoUninitialize();
+            return 0;
+        }
         const auto root = std::filesystem::current_path() / "DeskTodo.Next" / "build" / "runtime-screenshot" /
             (std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
         std::filesystem::create_directories(root);
         SetEnvironmentVariableW(L"DESKTODO_CAPTURE_ROOT", root.c_str());
         ScreenshotOcrTestAccess::CheckInitialSelection();
+        ScreenshotOcrTestAccess::CheckPropertyClicks();
+        ScreenshotOcrTestAccess::CheckHoverRepaint();
         ScreenshotOcrTestAccess::CheckAnnotations();
         ScreenshotOcrTestAccess::CheckResize();
         ScreenshotOcrTestAccess::CheckSaveDialog(root);

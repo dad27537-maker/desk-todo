@@ -6,6 +6,9 @@
 #include <vector>
 #include <deque>
 #include "Services/AsyncFileMoveService.h"
+#include "Services/DesktopLayerSession.h"
+#include "Services/ExplorerDesktopDrop.h"
+#include "Services/WidgetHost.h"
 #include "Rendering/FenceRenderer.h"
 #include "Rendering/SnapRenderer.h"
 #include "Models/Fence.h"
@@ -80,6 +83,7 @@ public:
     void RequestRedraw();
     void ExecuteCommand(const std::wstring& command);
     void WaitForFileMoves() { asyncFileMoves.Wait(); }
+    bool ReleasedDesktopItems() const { return desktopItemsReleased; }
 
     HWND Handle() const { return hwnd; }
 
@@ -87,7 +91,9 @@ private:
     class DropTarget;
 
     HWND hwnd = nullptr;
-    HWND desktopHostWindow = nullptr;
+    DesktopLayerSession desktopLayer;
+    WidgetHost widgetHost;
+    ExplorerDesktopDrop explorerDrop;
     FenceManager* fenceManager = nullptr;
     FenceRenderer renderer;
     SnapRenderer snapRenderer;
@@ -126,6 +132,7 @@ private:
     UINT screenshotHotkeyVirtualKey = 0;
     bool screenshotHotkeyRegistered = false;
     bool exitInProgress = false;
+    bool desktopItemsReleased = false;
     std::wstring displayTopologySignature;
     MonitorService::DisplayTopologySnapshot displayTopologySnapshot;
     MonitorService::DisplayTopologySnapshot topologyCandidate;
@@ -162,6 +169,8 @@ private:
     ULONGLONG backbufferGeneration = 0;
     ULONGLONG completeFrameGeneration = 0;
     bool forceFullRedraw = true;
+    bool changingSurfaceBounds = false;
+    bool trackingMouseLeave = false;
     bool backbufferHasCompleteFrame = false;
     ULONGLONG lastRenderTick = 0;
     bool interactiveRedrawPending = false;
@@ -169,6 +178,16 @@ private:
     RECT previousInteractiveDirtyRect{};
     bool previousInteractiveDirtyValid = false;
     ULONGLONG lastDesktopLayoutSyncTick = 0;
+    ULONGLONG desktopDragQuietUntil = 0;
+    bool desktopReconcileScheduled = false;
+    bool desktopViewDirty = true;
+    bool clockOnlyFrame = false;
+    ULONGLONG lastDesktopCheck = 0;
+    ULONGLONG lastTopologyProbe = 0;
+    bool slowLayerTimer = false;
+    void ReleaseOverlayBuffer();
+    ULONGLONG lastPassiveCapture = 0;
+    bool DesktopSyncAllowed() const;
     bool nativeDesktopInputRegistered = false;
     bool nativeDesktopMouseDown = false;
     bool nativeDesktopMouseMoved = false;
@@ -214,6 +233,7 @@ private:
     static constexpr UINT_PTR INTERACTIVE_REDRAW_TIMER_ID = 1010;
     static constexpr UINT_PTR DESKTOP_RECONCILE_TIMER_ID = 1011;
     static constexpr UINT_PTR SHOW_INSTANCE_TIMER_ID = 1012;
+    static constexpr UINT_PTR SURFACE_RETRY_TIMER_ID = 1016;
     static constexpr UINT_PTR CLOCK_TIMER_ID = 1013;
     static constexpr UINT_PTR FILE_MOVE_TIMER_ID = 1014;
     static constexpr UINT_PTR NATIVE_DESKTOP_CAPTURE_TIMER_ID = 1015;
@@ -242,14 +262,11 @@ private:
     void RestoreLayout();
     FenceTitleControl HitTestTitleControl(const Fence& fence, POINT pt) const;
     ResizeEdge HitTestResizeEdge(const Fence& fence, POINT pt) const;
-    std::wstring SelectFolder();
 
     bool EnsureBackbuffer(int w, int h);
     void ResetRenderResources();
     void ClearBackbufferRect(const RECT& localRect);
-    void AttachToDesktopHost(const RECT& virtualScreen);
     bool PlaceInDesktopLayer();
-    bool PositionForVirtualScreen(const RECT& virtualScreen);
     void Render();
     void ObserveNativeDesktopMouse(const RAWMOUSE& mouse);
     void CaptureNativeDesktopDrop();

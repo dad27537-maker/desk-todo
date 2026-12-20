@@ -58,6 +58,21 @@ int main() {
                       << " bitmap requests=" << bitmapRequests << '\n';
         };
         draw("full frame excludes scrolled-out row", nullptr, {}, 1);
+        // A partially updated DIB must keep pixels outside the dirty region,
+        // and a cleared old location must stay transparent after EndDraw.
+        GdiFlush();
+        auto* argb = static_cast<DWORD*>(pixels);
+        const DWORD untouched = argb[140 * 400 + 240];
+        RECT cleared{50, 125, 140, 160};
+        for (LONG y = cleared.top; y < cleared.bottom; ++y)
+            ZeroMemory(argb + y * 400 + cleared.left, (cleared.right - cleared.left) * sizeof(DWORD));
+        renderer.BeginFrame(&cleared);
+        const bool uploaded = renderer.EndFrame();
+        GdiFlush();
+        const bool preservesClip = uploaded && (untouched >> 24) != 0 &&
+            argb[140 * 400 + 240] == untouched && argb[140 * 400 + 75] == 0;
+        failures += !preservesClip;
+        std::cout << (preservesClip ? "PASS " : "FAIL ") << "dirty DIB retains transparent and untouched pixels\n";
         RECT textDirty{100, 55, 200, 90};
         draw("list text-only dirty region does not load icon", &textDirty, {}, 0);
         RECT iconDirty{20, 60, 40, 80};

@@ -1,4 +1,5 @@
 #include "ScreenshotTool.h"
+#include "DeskBoxChrome.h"
 
 #include "Models/CaptureRegion.h"
 #include "Services/DesktopPathService.h"
@@ -35,12 +36,14 @@ RECT ToClientRect(const RECT& screenRect, const RECT& virtualScreen) {
 
 void FillArea(HDC dc, const RECT& rect, COLORREF color) {
     if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-    HBRUSH brush = CreateSolidBrush(color);
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush);
+    const auto previous = SetDCBrushColor(dc, color);
+    FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, previous);
 }
 
-void ShadeArea(HDC dc, const RECT& rect, BYTE opacity) {
+void ShadeArea(HDC dc, RECT rect, BYTE opacity) {
+    RECT clip{};
+    if (GetClipBox(dc, &clip) != ERROR && !IntersectRect(&rect, &rect, &clip)) return;
     const int width = rect.right - rect.left;
     const int height = rect.bottom - rect.top;
     if (width <= 0 || height <= 0) return;
@@ -60,6 +63,26 @@ void ShadeArea(HDC dc, const RECT& rect, BYTE opacity) {
     SelectObject(layer, old);
     DeleteObject(bitmap);
     DeleteDC(layer);
+}
+
+RECT MonitorBounds(POINT point, RECT desktop) {
+    MONITORINFO info{sizeof(info)};
+    RECT screen{};
+    if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &info) &&
+        IntersectRect(&screen, &info.rcMonitor, &desktop)) return screen;
+    return desktop;
+}
+
+constexpr int panelWidth = 220;
+constexpr int panelHeight = 156;
+RECT MagnifierBounds(POINT cursor, RECT desktop) {
+    const RECT screen = MonitorBounds(cursor, desktop);
+    LONG x = cursor.x + 28, y = cursor.y - panelHeight - 28;
+    if (x + panelWidth > screen.right) x = cursor.x - panelWidth - 28;
+    if (y < screen.top) y = cursor.y + 28;
+    x = (std::clamp)(x, screen.left + 2, (std::max)(screen.left + 2, screen.right - panelWidth - 2));
+    y = (std::clamp)(y, screen.top + 2, (std::max)(screen.top + 2, screen.bottom - panelHeight - 2));
+    return ToClientRect({x, y, x + panelWidth, y + panelHeight}, desktop);
 }
 
 void CaptureDiag(const wchar_t* message) {
@@ -484,7 +507,15 @@ void ScreenshotTool::PaintCapture(HDC dc) {
     RECT client{};
     GetClientRect(captureWindow_, &client);
     HDC output = dc;
-    if (EnsureCaptureBuffer(dc, client.right, client.bottom)) dc = captureBufferDc_;
+    int savedBuffer = 0;
+    if (EnsureCaptureBuffer(dc, client.right, client.bottom)) {
+        dc = captureBufferDc_;
+        RECT dirty{};
+        if (GetClipBox(output, &dirty) != ERROR && !EqualRect(&dirty, &client)) {
+            savedBuffer = SaveDC(dc);
+            if (savedBuffer) IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        }
+    }
     HDC source = CreateCompatibleDC(dc);
     HGDIOBJ old = SelectObject(source, screenBitmap_);
     BitBlt(dc, 0, 0, client.right, client.bottom, source, 0, 0, SRCCOPY);
@@ -494,9 +525,7 @@ void ScreenshotTool::PaintCapture(HDC dc) {
         ShadeArea(dc, { 0, selected.bottom, client.right, client.bottom }, 150);
         ShadeArea(dc, { 0, selected.top, selected.left, selected.bottom }, 150);
         ShadeArea(dc, { selected.right, selected.top, client.right, selected.bottom }, 150);
-        BitBlt(dc, selected.left, selected.top,
-               selected.right - selected.left, selected.bottom - selected.top,
-               source, selected.left, selected.top, SRCCOPY);
+        // Only the four outside strips were shaded. The selection is already intact.
         const int savedDc = SaveDC(dc);
         IntersectClipRect(dc, selected.left, selected.top, selected.right, selected.bottom);
         PaintAnnotations(dc, { virtualScreen_.left, virtualScreen_.top });
@@ -524,8 +553,11 @@ void ScreenshotTool::PaintCapture(HDC dc) {
         wchar_t dimensions[64]{};
         swprintf_s(dimensions, L"%ld × %ld", selection_.right - selection_.left,
                    selection_.bottom - selection_.top);
-        RECT label{ selected.left, (std::max)(0L, selected.top - 28), selected.left + 130, selected.top };
-        FillArea(dc, label, RGB(26, 29, 36));
+        const RECT screen = ToClientRect(MonitorBounds({selection_.left, selection_.top}, virtualScreen_), virtualScreen_);
+        const LONG left = (std::clamp)(selected.left, screen.left, (std::max)(screen.left, screen.right - 130));
+        const LONG y = selected.top >= screen.top + 36 ? selected.top - 36 : screen.top + 8;
+        RECT label{left, y, left + 130, y + 28};
+        DeskBoxChrome::Tile(dc, label, DeskBoxChrome::Ink, DeskBoxChrome::Ink);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(235, 239, 244));
         DrawTextW(dc, dimensions, -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -533,7 +565,12 @@ void ScreenshotTool::PaintCapture(HDC dc) {
         ShadeArea(dc, client, 105);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(240, 242, 246));
-        RECT hint{ 0, 20, client.right, 62 };
+        POINT cursor = cursorPosition_;
+        if (!cursorPositionValid_) GetPhysicalCursorPos(&cursor);
+        const RECT screen = ToClientRect(MonitorBounds(cursor, virtualScreen_), virtualScreen_);
+        const LONG center = (screen.left + screen.right) / 2;
+        RECT hint{ center - 158, screen.top + 20, center + 158, screen.top + 58 };
+        DeskBoxChrome::Tile(dc, hint, DeskBoxChrome::Ink, DeskBoxChrome::Ink, 8);
         DrawTextW(dc, L"拖动选择截图区域 · Esc 或右键取消", -1, &hint,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
@@ -541,6 +578,7 @@ void ScreenshotTool::PaintCapture(HDC dc) {
     DeleteDC(source);
     PaintMagnifier(dc);
     if (selectionReady_) PaintCaptureToolbar(dc);
+    if (savedBuffer) RestoreDC(dc, savedBuffer);
     if (dc != output) {
         BitBlt(output, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
     }
@@ -549,8 +587,6 @@ void ScreenshotTool::PaintCapture(HDC dc) {
 void ScreenshotTool::PaintMagnifier(HDC dc) {
     if (!cursorPositionValid_ || !screenBitmap_) return;
 
-    constexpr int panelWidth = 220;
-    constexpr int panelHeight = 156;
     constexpr int footerHeight = 28;
     constexpr int zoom = 5;
     const int screenWidth = virtualScreen_.right - virtualScreen_.left;
@@ -568,16 +604,7 @@ void ScreenshotTool::PaintMagnifier(HDC dc) {
     cursor.x = (std::clamp<LONG>)(cursor.x, 0L, static_cast<LONG>(screenWidth - 1));
     cursor.y = (std::clamp<LONG>)(cursor.y, 0L, static_cast<LONG>(screenHeight - 1));
 
-    POINT panelTopLeft{ cursor.x + 28, cursor.y - panelHeight - 28 };
-    if (panelTopLeft.x + panelWidth > screenWidth) panelTopLeft.x = cursor.x - panelWidth - 28;
-    if (panelTopLeft.y < 0) panelTopLeft.y = cursor.y + 28;
-    panelTopLeft.x = (std::clamp<LONG>)(panelTopLeft.x, 2L,
-                                        static_cast<LONG>(screenWidth - panelWidth - 2));
-    panelTopLeft.y = (std::clamp<LONG>)(panelTopLeft.y, 2L,
-                                        static_cast<LONG>(screenHeight - panelHeight - 2));
-
-    RECT panel{ panelTopLeft.x, panelTopLeft.y,
-                panelTopLeft.x + panelWidth, panelTopLeft.y + panelHeight };
+    const RECT panel = MagnifierBounds(cursorPosition_, virtualScreen_);
     RECT image{ panel.left + 2, panel.top + 2,
                 panel.right - 2, panel.bottom - footerHeight - 2 };
     const int sourceLeft = static_cast<int>((std::clamp<LONG>)
@@ -616,7 +643,7 @@ void ScreenshotTool::PaintMagnifier(HDC dc) {
 
     RECT footer{ panel.left + 2, panel.bottom - footerHeight - 2,
                  panel.right - 2, panel.bottom - 2 };
-    FillArea(dc, footer, RGB(31, 37, 48));
+    FillArea(dc, footer, DeskBoxChrome::Ink);
     wchar_t details[128]{};
     swprintf_s(details, L"%ld,%ld  RGB(%u,%u,%u)  %dx",
         cursorPosition_.x, cursorPosition_.y,
@@ -651,58 +678,55 @@ RECT ScreenshotTool::ToolbarScreen() const {
 }
 
 void ScreenshotTool::PaintCaptureToolbar(HDC dc) {
-    const CaptureToolbarLayout layout = CaptureToolbar::Build(selection_, ToolbarScreen());
-    RECT bar = ToClientRect(layout.bounds, virtualScreen_);
-    HBRUSH background = CreateSolidBrush(RGB(250, 251, 252));
-    HPEN border = CreatePen(PS_SOLID, 1, RGB(203, 210, 220));
-    HGDIOBJ oldBrush = SelectObject(dc, background);
-    HGDIOBJ oldPen = SelectObject(dc, border);
-    RoundRect(dc, bar.left, bar.top, bar.right, bar.bottom, 12, 12);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(border);
-    DeleteObject(background);
-
+    using namespace DeskBoxChrome;
+    const RECT screen = ToolbarScreen();
+    const auto layout = CaptureToolbar::Build(selection_, screen);
+    // The property strip and hint can extend 54 + 38 px past either edge.
+    // Avoid creating fonts and icon pens for magnifier-only paints elsewhere.
+    RECT area = ToClientRect(layout.bounds, virtualScreen_);
+    InflateRect(&area, 0, 92);
+    area.left = screen.left - virtualScreen_.left;
+    area.right = screen.right - virtualScreen_.left;
+    if (!RectVisible(dc, &area)) return;
+    Tile(dc, ToClientRect(layout.bounds, virtualScreen_), Surface, Edge, 9);
     SetBkMode(dc, TRANSPARENT);
     for (size_t index = 0; index < layout.buttons.size(); ++index) {
-        RECT button = ToClientRect(layout.buttons[index], virtualScreen_);
-        const bool selectedAction = ToolbarActions[index] == activeTool_;
-        const bool hovered = ToolbarActions[index] == hoveredHintAction_;
-        if (selectedAction || hovered) {
-            RECT highlight{ button.left + 4, button.top + 5, button.right - 4, button.bottom - 5 };
-            HBRUSH selected = CreateSolidBrush(selectedAction ? RGB(221, 238, 255) : RGB(235, 239, 245));
-            HGDIOBJ previousBrush = SelectObject(dc, selected);
-            HPEN noBorder = CreatePen(PS_NULL, 0, RGB(214, 243, 235));
-            HGDIOBJ previousPen = SelectObject(dc, noBorder);
-            RoundRect(dc, highlight.left, highlight.top, highlight.right, highlight.bottom, 9, 9);
-            SelectObject(dc, previousPen); SelectObject(dc, previousBrush);
-            DeleteObject(noBorder); DeleteObject(selected);
-        }
-        if (index == 5 || index == 8 || index == 11 || index == 13) {
-            HPEN separator = CreatePen(PS_SOLID, 1, RGB(218, 221, 226));
-            HGDIOBJ previous = SelectObject(dc, separator);
-            MoveToEx(dc, button.left, button.top + 9, nullptr);
-            LineTo(dc, button.left, button.bottom - 9);
-            SelectObject(dc, previous);
-            DeleteObject(separator);
-        }
+        const RECT button = ToClientRect(layout.buttons[index], virtualScreen_);
         const auto action = ToolbarActions[index];
         const bool disabled = (action == CaptureAction::Undo && marks_.empty() && !editingText_) ||
             (action == CaptureAction::Redo && redo_.empty());
-        DrawCaptureIcon(dc, button, action, disabled ? RGB(184,191,202) :
-            action == CaptureAction::Cancel ? RGB(220,70,73) :
-            (selectedAction || action == CaptureAction::Copy) ? RGB(0,116,239) : RGB(45,56,72));
+        const bool selected = action == activeTool_;
+        const bool hovered = action == hoveredHintAction_ && !disabled;
+        const bool done = action == CaptureAction::Copy;
+        const bool cancel = action == CaptureAction::Cancel;
+        if (done || selected || hovered) {
+            RECT highlight = button;
+            InflateRect(&highlight, -5, -5);
+            const auto fill = done ? (hovered ? Pressed : Accent) : selected ? Selected :
+                cancel ? RGB(255, 235, 237) : Hover;
+            Tile(dc, highlight, fill, fill);
+        }
+        if (action == CaptureAction::Undo || action == CaptureAction::Ocr ||
+            action == CaptureAction::Pin || cancel) {
+            FillArea(dc, {button.left, button.top + 12, button.left + 1, button.bottom - 12}, Edge);
+        }
+        DrawCaptureIcon(dc, button, action, disabled ? RGB(166, 176, 190) :
+            done ? Surface : cancel ? RGB(196, 43, 56) : selected ? Accent : Ink);
     }
-    if (IsStyleToolActive()) PaintCaptureProperties(dc);
-    PaintCaptureHint(dc);
+    RECT stack = layout.bounds;
+    if (IsStyleToolActive()) {
+        const auto props = CaptureToolbar::BuildProperty(layout, screen, activeTool_ == CaptureAction::Text);
+        PaintCaptureProperties(dc, props);
+        UnionRect(&stack, &layout.bounds, &props.bounds);
+    }
+    PaintCaptureHint(dc, layout, stack, screen);
 }
 
-void ScreenshotTool::PaintCaptureHint(HDC dc) {
+void ScreenshotTool::PaintCaptureHint(HDC dc, const CaptureToolbarLayout& toolbar, RECT stack, RECT screen) {
     const bool recognizing = ocrWork_ && !ocrWork_->complete.load();
     const CaptureAction hintAction = recognizing ? CaptureAction::Ocr :
         (hoveredHintAction_ != CaptureAction::None ? hoveredHintAction_ : clickedHintAction_);
     if (hintAction == CaptureAction::None) return;
-    const auto toolbar = CaptureToolbar::Build(selection_, ToolbarScreen());
     size_t index = 0;
     for (; index < std::size(ToolbarActions); ++index) {
         if (ToolbarActions[index] == hintAction) break;
@@ -711,32 +735,20 @@ void ScreenshotTool::PaintCaptureHint(HDC dc) {
 
     const RECT button = toolbar.buttons[index];
     const wchar_t* label = recognizing ? L"正在识别，Esc 取消" : CaptureActionHint(hintAction);
-    const int width = recognizing ? 172 : (hintAction == CaptureAction::LatexOcr ? 124 : 92);
-    LONG left = (button.left + button.right - width) / 2;
-    LONG top = toolbar.bounds.top - 40;
-    if (top < virtualScreen_.top + 4) top = toolbar.bounds.bottom + 8;
-    if (left < virtualScreen_.left + 4) left = virtualScreen_.left + 4;
-    if (left + width > virtualScreen_.right - 4)
-        left = virtualScreen_.right - width - 4;
-    RECT hint = ToClientRect({ left, top, left + width, top + 32 }, virtualScreen_);
-
-    HBRUSH brush = CreateSolidBrush(RGB(36, 43, 55));
-    HPEN pen = CreatePen(PS_NULL, 0, RGB(36, 43, 55));
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    RoundRect(dc, hint.left, hint.top, hint.right, hint.bottom, 9, 9);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(pen);
-    DeleteObject(brush);
-
     HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
     HGDIOBJ oldFont = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(250, 251, 252));
-    DrawTextW(dc, label, -1, &hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SIZE size{};
+    GetTextExtentPoint32W(dc, label, lstrlenW(label), &size);
+    RECT hint = CaptureToolbar::HintBounds(button, stack, screen, size.cx + 24);
+    if (!IsRectEmpty(&hint)) {
+        hint = ToClientRect(hint, virtualScreen_);
+        DeskBoxChrome::Tile(dc, hint, DeskBoxChrome::Ink, DeskBoxChrome::Ink);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, DeskBoxChrome::Surface);
+        DrawTextW(dc, label, -1, &hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     SelectObject(dc, oldFont);
     DeleteObject(font);
 }
@@ -748,29 +760,10 @@ bool ScreenshotTool::IsStyleToolActive() const {
            activeTool_ == CaptureAction::Rectangle;
 }
 
-void ScreenshotTool::PaintCaptureProperties(HDC dc) {
+void ScreenshotTool::PaintCaptureProperties(HDC dc, const CapturePropertyLayout& layout) {
+    using namespace DeskBoxChrome;
     const bool textMode = activeTool_ == CaptureAction::Text;
-    const auto toolbar = CaptureToolbar::Build(selection_, ToolbarScreen());
-    const auto layout = CaptureToolbar::BuildProperty(toolbar, ToolbarScreen(), textMode);
-    RECT panel = ToClientRect(layout.bounds, virtualScreen_);
-
-    RECT shadow = panel;
-    OffsetRect(&shadow, 0, 3);
-    HBRUSH shadowBrush = CreateSolidBrush(RGB(98, 105, 116));
-    HPEN shadowPen = CreatePen(PS_NULL, 0, RGB(98, 105, 116));
-    HGDIOBJ oldBrush = SelectObject(dc, shadowBrush);
-    HGDIOBJ oldPen = SelectObject(dc, shadowPen);
-    RoundRect(dc, shadow.left, shadow.top, shadow.right, shadow.bottom, 12, 12);
-    SelectObject(dc, oldPen); SelectObject(dc, oldBrush);
-    DeleteObject(shadowPen); DeleteObject(shadowBrush);
-
-    HBRUSH background = CreateSolidBrush(RGB(250, 251, 252));
-    HPEN border = CreatePen(PS_SOLID, 1, RGB(203, 210, 220));
-    oldBrush = SelectObject(dc, background);
-    oldPen = SelectObject(dc, border);
-    RoundRect(dc, panel.left, panel.top, panel.right, panel.bottom, 12, 12);
-    SelectObject(dc, oldPen); SelectObject(dc, oldBrush);
-    DeleteObject(border); DeleteObject(background);
+    Tile(dc, ToClientRect(layout.bounds, virtualScreen_), Surface, Edge, 9);
 
     SetBkMode(dc, TRANSPARENT);
     HFONT font = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
@@ -780,11 +773,19 @@ void ScreenshotTool::PaintCaptureProperties(HDC dc) {
 
     if (textMode) {
         RECT fontButton = ToClientRect(layout.fontButton, virtualScreen_);
-        FillArea(dc, fontButton, RGB(239, 242, 246));
-        SetTextColor(dc, RGB(35, 43, 56));
-        std::wstring label = AnnotationFonts[textFontIndex_ % std::size(AnnotationFonts)];
-        label += L"  \u2304";
-        DrawTextW(dc, label.c_str(), -1, &fontButton,
+        Tile(dc, fontButton, Canvas, Edge);
+        SetTextColor(dc, Ink);
+        constexpr const wchar_t* labels[] = { L"微软雅黑 UI", L"宋体", L"Arial", L"Consolas" };
+        static_assert(std::size(labels) == std::size(AnnotationFonts));
+        const LONG x = fontButton.right - 16, y = (fontButton.top + fontButton.bottom) / 2;
+        const POINT chevron[] = {{x-4, y-2}, {x, y+2}, {x+4, y-2}};
+        auto pen = SelectObject(dc, GetStockObject(DC_PEN));
+        auto color = SetDCPenColor(dc, Secondary);
+        Polyline(dc, chevron, 3);
+        SetDCPenColor(dc, color);
+        SelectObject(dc, pen);
+        fontButton.right -= 16;
+        DrawTextW(dc, labels[textFontIndex_ % std::size(labels)], -1, &fontButton,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
@@ -796,16 +797,16 @@ void ScreenshotTool::PaintCaptureProperties(HDC dc) {
         RECT button = ToClientRect(layout.widthButtons[index], virtualScreen_);
         const int value = textMode ? AnnotationTextSizes[index] : AnnotationWidths[index];
         const bool selected = value == activeWidth;
-        FillArea(dc, button, selected ? RGB(221,238,255) : RGB(246,247,249));
-        SetTextColor(dc, selected ? RGB(0,116,239) : RGB(55,65,81));
+        if (selected) Tile(dc, button, Selected, Selected);
+        SetTextColor(dc, selected ? Accent : Ink);
         if (!textMode) {
-            auto dot = CreateSolidBrush(GetTextColor(dc));
-            auto before = SelectObject(dc, dot);
+            auto before = SelectObject(dc, GetStockObject(DC_BRUSH));
+            auto original = SetDCBrushColor(dc, GetTextColor(dc));
             auto outline = SelectObject(dc, GetStockObject(NULL_PEN));
             const LONG x = (button.left + button.right)/2, y = (button.top + button.bottom)/2;
             const int r = value/2 + 1;
             Ellipse(dc, x-r, y-r, x+r+1, y+r+1);
-            SelectObject(dc, outline); SelectObject(dc, before); DeleteObject(dot);
+            SelectObject(dc, outline); SelectObject(dc, before); SetDCBrushColor(dc, original);
             continue;
         }
         const std::wstring valueText = std::to_wstring(value);
@@ -817,19 +818,31 @@ void ScreenshotTool::PaintCaptureProperties(HDC dc) {
     if (activeTool_ == CaptureAction::Arrow) activeColor = arrowColor_;
     if (activeTool_ == CaptureAction::Rectangle) activeColor = rectangleColor_;
     if (textMode) activeColor = textColor_;
+    auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    auto pen = SelectObject(dc, GetStockObject(DC_PEN));
+    const auto oldFill = GetDCBrushColor(dc);
+    const auto oldEdge = GetDCPenColor(dc);
     for (size_t index = 0; index < layout.colorButtons.size(); ++index) {
         RECT swatch = ToClientRect(layout.colorButtons[index], virtualScreen_);
-        HBRUSH colorBrush = CreateSolidBrush(AnnotationColors[index]);
-        const bool selected = AnnotationColors[index] == activeColor;
-        HPEN colorBorder = CreatePen(PS_SOLID, selected ? 3 : 1,
-            selected ? RGB(0, 116, 239) : RGB(190, 196, 205));
-        oldBrush = SelectObject(dc, colorBrush);
-        oldPen = SelectObject(dc, colorBorder);
-        Ellipse(dc, swatch.left, swatch.top, swatch.right, swatch.bottom);
-        SelectObject(dc, oldPen); SelectObject(dc, oldBrush);
-        DeleteObject(colorBorder); DeleteObject(colorBrush);
+        const int radius = (std::min)(14L, (swatch.right - swatch.left) / 2);
+        const LONG x = (swatch.left + swatch.right)/2, y = (swatch.top + swatch.bottom)/2;
+        if (AnnotationColors[index] == activeColor) {
+            SetDCBrushColor(dc, Accent);
+            SetDCPenColor(dc, Accent);
+            Ellipse(dc, x-radius, y-radius, x+radius, y+radius);
+            SetDCBrushColor(dc, Surface);
+            SetDCPenColor(dc, Surface);
+            Ellipse(dc, x-radius+2, y-radius+2, x+radius-2, y+radius-2);
+        }
+        SetDCBrushColor(dc, AnnotationColors[index]);
+        SetDCPenColor(dc, AnnotationColors[index] == RGB(250,250,250) ? Edge : AnnotationColors[index]);
+        const int r = (std::max)(1, radius - 4);
+        Ellipse(dc, x-r, y-r, x+r, y+r);
     }
-
+    SetDCBrushColor(dc, oldFill);
+    SetDCPenColor(dc, oldEdge);
+    SelectObject(dc, pen);
+    SelectObject(dc, brush);
     SelectObject(dc, oldFont);
     DeleteObject(font);
 }
@@ -837,8 +850,9 @@ void ScreenshotTool::PaintCaptureProperties(HDC dc) {
 bool ScreenshotTool::HandlePropertyClick(POINT screenPoint) {
     if (!IsStyleToolActive()) return false;
     const bool textMode = activeTool_ == CaptureAction::Text;
-    const auto toolbar = CaptureToolbar::Build(selection_, ToolbarScreen());
-    const auto layout = CaptureToolbar::BuildProperty(toolbar, ToolbarScreen(), textMode);
+    const RECT screen = ToolbarScreen();
+    const auto toolbar = CaptureToolbar::Build(selection_, screen);
+    const auto layout = CaptureToolbar::BuildProperty(toolbar, screen, textMode);
     if (!PtInRect(&layout.bounds, screenPoint)) return false;
 
     if (textMode && PtInRect(&layout.fontButton, screenPoint)) {
@@ -1390,8 +1404,9 @@ void ScreenshotTool::UpdateCaptureCursor(POINT screenPoint) {
     LPCWSTR cursor = IDC_CROSS;
     if (ocrWork_ || saving_) cursor = IDC_APPSTARTING;
     else if (selectionReady_ && !selecting_) {
-        const auto toolbar = CaptureToolbar::Build(selection_, ToolbarScreen());
-        const auto properties = CaptureToolbar::BuildProperty(toolbar, ToolbarScreen(), activeTool_ == CaptureAction::Text);
+        const RECT screen = ToolbarScreen();
+        const auto toolbar = CaptureToolbar::Build(selection_, screen);
+        const auto properties = CaptureToolbar::BuildProperty(toolbar, screen, activeTool_ == CaptureAction::Text);
         const bool overControls = PtInRect(&toolbar.bounds, screenPoint) ||
             (IsStyleToolActive() && PtInRect(&properties.bounds, screenPoint));
         const unsigned edges = resizingEdges_ ? resizingEdges_ :
@@ -1529,12 +1544,25 @@ LRESULT ScreenshotTool::OnCaptureMessage(UINT message, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         POINT hoverPoint{ GET_X_LPARAM(lp) + virtualScreen_.left,
                            GET_Y_LPARAM(lp) + virtualScreen_.top };
+        const POINT previous = cursorPosition_;
+        const bool wasVisible = cursorPositionValid_;
         cursorPosition_ = hoverPoint;
         cursorPositionValid_ = true;
         CaptureAction hoverAction = CaptureAction::None;
         if (selectionReady_ && !selecting_ && !movingSelection_ && !annotating_ && !resizingEdges_) {
             hoverAction = CaptureToolbar::HitTest(
                 CaptureToolbar::Build(selection_, ToolbarScreen()), hoverPoint);
+            if (hoverAction == hoveredHintAction_ && wasVisible) {
+                UpdateCaptureCursor(hoverPoint);
+                if (previous.x != hoverPoint.x || previous.y != hoverPoint.y) {
+                    for (POINT point : {previous, hoverPoint}) {
+                        auto dirty = MagnifierBounds(point, virtualScreen_);
+                        InflateRect(&dirty, 2, 2);
+                        InvalidateRect(captureWindow_, &dirty, FALSE);
+                    }
+                }
+                return 0;
+            }
         }
         if (hoverAction != hoveredHintAction_) hoveredHintAction_ = hoverAction;
         UpdateCaptureCursor(hoverPoint);

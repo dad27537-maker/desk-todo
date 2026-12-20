@@ -2,6 +2,7 @@
 #include "Services/DesktopPathService.h"
 #include "Services/FileService.h"
 #include "Services/FileMoveService.h"
+#include "Services/ManagedStorage.h"
 #include "Services/ConfigService.h"
 #include "Services/ShellIntegrationService.h"
 
@@ -11,8 +12,82 @@
 #include <fstream>
 #include <iostream>
 
+// Exercise the same handoff flag as AppCore. Keep the fixture for the
+// managed import probe, which consumes the exact serialized JSON.
+static int UnifiedHandoffProbe(bool mixedSeparators) {
+    namespace fs = std::filesystem;
+    const auto root = fs::current_path() / L"unified-fixture";
+    if (!fs::create_directory(root)) return 70;
+    for (const auto name : { L"data", L"desktop", L"public", L"mapped", L"storage" })
+        fs::create_directory(root / name);
+    if (!SetEnvironmentVariableW(L"DESKTODO_DATA_ROOT", (root / L"data").c_str()) ||
+        !SetEnvironmentVariableW(L"DESKTODO_DESKTOP_ROOT", (root / L"desktop").c_str()) ||
+        !SetEnvironmentVariableW(L"DESKTODO_PUBLIC_DESKTOP_ROOT", (root / L"public").c_str())) return 71;
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 72;
+    struct ComScope { ~ComScope() { CoUninitialize(); } } com;
+    // Cross-volume staging adds a long directory name. The entire tree,
+    // including enumeration and verification, must accept > MAX_PATH.
+    const auto deepSource = ManagedStorage::ExtendedPath(root / L"long-source");
+    const auto stage = ManagedStorage::ExtendedPath(root / L".DeskTodo-stage-test");
+    const auto suffix = fs::path(std::wstring(105, L'a')) / std::wstring(105, L'b') / L"report.txt";
+    if (!fs::create_directories((deepSource / suffix).parent_path())) return 78;
+    std::ofstream(deepSource / suffix, std::ios::binary) << "verified";
+    if (!ManagedStorage::CopyChecked(deepSource, stage) ||
+        fs::file_size(stage / suffix) != 8 ||
+        !ManagedStorage::Identical(deepSource / suffix, stage / suffix)) return 79;
+    const auto storage = (root / L"storage").wstring();
+    std::ofstream(root / L"data/storage-root.dat", std::ios::binary)
+        .write(reinterpret_cast<const char*>(storage.data()), storage.size() * sizeof(wchar_t));
+    const auto file = root / L"desktop" / L"report.txt";
+    const auto external = mixedSeparators ? root / L"public/ref.txt" : root / L"public" / L"ref.txt";
+    std::ofstream(file) << "test";
+    std::ofstream(external) << "ref";
+    std::ofstream(root / L"desktop/unrelated.txt") << "keep";
+    std::ofstream(root / L"mapped/keep.txt") << "keep";
+    Fence ordinary, mapped, clock, game;
+    ordinary.id = L"box_a";
+    ordinary.title = L"收纳测试";
+    ordinary.locked = ordinary.collapsed = true;
+    ordinary.viewMode = FenceViewMode::List;
+    ordinary.organizeExtensions = {L".txt"};
+    ordinary.memberPaths = {file.wstring(), external.wstring()};
+    ordinary.itemOrder = {L"@path:" + file.wstring(), L"@path:" + external.wstring()};
+    mapped.id = L"box_b";
+    mapped.title = L"映射测试";
+    mapped.isMappedFolder = true;
+    mapped.folderPath = (root / L"mapped").wstring();
+    game.id = L"game";
+    game.kind = FenceKind::Game;
+    clock.id = L"clock";
+    clock.kind = FenceKind::Clock;
+    ordinary.rect = mapped.rect = game.rect = clock.rect = {40,60,390,320};
+    ConfigService config;
+    if (!config.SaveFences({ordinary, mapped, clock, game})) return 73;
+    for (int run = 0; run < 2; ++run) {
+        FenceManager manager;
+        if (!manager.Initialize(GetModuleHandleW(nullptr), true)) return 74;
+        if (manager.GetAllFencesRef().size() != 2 || !manager.GetFenceById(L"clock") ||
+            !manager.GetFenceById(L"game") || manager.CreateFenceAt({1,1}, L"duplicate")) return 75;
+        manager.Shutdown();
+        if (!fs::exists(root / L"data/file-widgets.pending.json") || fs::exists(file) ||
+            !fs::exists(root / L"storage/box_a/report.txt") ||
+            !fs::exists(root / L"storage/box_a/ref.txt.lnk") || !fs::exists(external) ||
+            !fs::exists(root / L"desktop/unrelated.txt") || !fs::exists(root / L"mapped/keep.txt")) return 76;
+    }
+    std::wstring shortcut;
+    if (!ShellIntegrationService::CreateItemShortcut(external.wstring(), (root / L"storage/box_a").wstring(), &shortcut) ||
+        fs::path(shortcut) != root / L"storage/box_a/ref.txt.lnk") {
+        std::wcerr << L"FAIL shortcut retry: " << shortcut << L"\n";
+        return 77;
+    }
+    std::cout << "PASS unified handoff, restart, file move, mapping, external shortcut retry, game and clock\n";
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     namespace fs = std::filesystem;
+    if (argc == 2 && wcscmp(argv[1], L"--unified-handoff") == 0) return UnifiedHandoffProbe(false);
+    if (argc == 2 && wcscmp(argv[1], L"--unified-handoff-mixed") == 0) return UnifiedHandoffProbe(true);
     if (argc == 3 &&
         wcscmp(argv[1], L"--repair-config-copy") == 0) {
         const fs::path probeRoot =
@@ -188,6 +263,7 @@ int wmain(int argc, wchar_t** argv) {
     { std::ofstream(sharedShortcutTarget) << "shortcut target"; }
     const fs::path externalShortcutDirectory =
         root / L"ExternalShortcuts";
+    fs::create_directories(externalShortcutDirectory);
     std::wstring externalShortcut;
     std::wstring desktopShortcut;
     const bool mirrorShortcutsCreated =
@@ -213,6 +289,19 @@ int wmain(int argc, wchar_t** argv) {
     }
     ConfigService stalePathConfig;
     stalePathConfig.SaveFences(stalePathFences);
+    // Name-based repair is only permitted before version 9. Exercise that
+    // migration with a legacy input instead of mislabelling current data.
+    {
+        const fs::path configPath = root / L"data" / L"config.json";
+        std::ifstream in(configPath, std::ios::binary);
+        std::string json((std::istreambuf_iterator<char>(in)), {});
+        in.close();
+        const std::string current = "\"version\": 10";
+        const auto pos = json.find(current);
+        if (pos == std::string::npos) return 78;
+        json.replace(pos, current.size(), "\"version\": 8");
+        std::ofstream(configPath, std::ios::binary) << json;
+    }
     FenceManager reloaded;
     const bool reloadInitialized = reloaded.Initialize(GetModuleHandleW(nullptr));
     const bool staleDesktopPathRepaired =
@@ -226,13 +315,12 @@ int wmain(int argc, wchar_t** argv) {
             sourceFence, externalShortcut);
     const fs::path migratedLegacyFile =
         desktop / legacyStoredFile.filename();
-    const bool legacyStoredItemMigrated =
-        fs::exists(migratedLegacyFile) &&
-        !fs::exists(legacyStoredFile) &&
-        reloaded.IsLogicalItem(
-            sourceFence, migratedLegacyFile.wstring()) &&
-        (GetFileAttributesW(migratedLegacyFile.c_str()) &
-            (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) == 0;
+    // The compatibility reader must no longer unpack a private folder onto
+    // the desktop. Only the unified handoff is allowed to relocate its data.
+    const bool legacyStoragePreserved =
+        !fs::exists(migratedLegacyFile) && fs::exists(legacyStoredFile) &&
+        fs::file_size(legacyStoredFile) == sizeof("legacy physical fence item") - 1 &&
+        !reloaded.IsLogicalItem(sourceFence, migratedLegacyFile.wstring());
     const bool persistedLocked = reloaded.IsLogicalItem(targetFence, lockedFile.wstring());
     const bool persistedExternal = reloaded.IsLogicalItem(sourceFence, externalProject.wstring());
     POINT persistedTwinA{}, persistedTwinB{};
@@ -289,6 +377,19 @@ int wmain(int argc, wchar_t** argv) {
         reloaded.InsertMappedDrop(mappedFence->id, mappedA.wstring(), {0, 0}, previousDrop) &&
         mappedFence->items.front().name == L"B.txt" && mappedFence->items.back().name == L"A.txt";
 
+    const fs::path movedFolder = mappedFolder / L"RealFolder";
+    fs::create_directories(movedFolder, error);
+    reloaded.RefreshFenceItems(mappedFence->id);
+    reloaded.PollMappedFolders();
+    std::wstring actualDestination;
+    const bool movedToDesktop = mappedMover.MoveToDirectory(movedFolder.wstring(), desktop.wstring(),
+        false, &actualDestination) == FileMoveResult::Success;
+    reloaded.CommitMappedMove(movedFolder.wstring(), actualDestination);
+    const bool removedImmediately = movedToDesktop && mappedFence->items.size() == 2 &&
+        !fs::exists(movedFolder) && fs::exists(desktop / L"RealFolder");
+    for (int i = 0; i < 10; ++i) { reloaded.PollMappedFolders(); Sleep(10); }
+    const bool noStaleMove = removedImmediately && mappedFence->items.size() == 2;
+    fs::remove(desktop / L"RealFolder", error);
     const fs::path gameLauncher = desktop / L"SampleGame.exe";
     const fs::path secondLauncher = desktop / L"SecondGame.lnk";
     const fs::path unsupportedLauncher = desktop / L"notes.txt";
@@ -483,6 +584,9 @@ int wmain(int argc, wchar_t** argv) {
         filingFence->monitorOnline = false;
         deferredOffline = reloaded.AutoOrganizeDesktop() == 0 &&
             !reloaded.IsLogicalItem(sourceFence, waitingDocument.wstring());
+        // A skipped batch can restore the entire vector from its snapshot.
+        filingFence = reloaded.GetFenceById(sourceFence);
+        if (!filingFence) return 79;
         filingFence->monitorOnline = true;
     }
     const bool customRoute = deferredOffline && stalePreviewSkipped && reloaded.AutoOrganizeDesktop() == 1 &&
@@ -598,7 +702,7 @@ int wmain(int argc, wchar_t** argv) {
         (std::istreambuf_iterator<char>(legacyHiddenConfigInput)),
         std::istreambuf_iterator<char>());
     legacyHiddenConfigInput.close();
-    const std::string currentVersion = "\"version\": 9";
+    const std::string currentVersion = "\"version\": 10";
     const auto versionPosition =
         legacyHiddenConfigText.find(currentVersion);
     if (versionPosition != std::string::npos) {
@@ -680,12 +784,12 @@ int wmain(int argc, wchar_t** argv) {
         duplicateAddIsIdempotent && lockedMembershipCount == 1 && movedBetweenFences &&
         movedMembershipOnly && externalAdded && externalStayedInPlace &&
         externalFullPathVisible && twinsAdded && twinOriginsSet && twinOriginsDistinct &&
-        publicDesktopAdded && reloadInitialized && legacyStoredItemMigrated &&
+        publicDesktopAdded && reloadInitialized && legacyStoragePreserved &&
         staleDesktopPathRepaired && shortcutMirrorCoalesced &&
         persistedLocked && persistedExternal &&
         persistedTwinOrigins && persistedPublic &&
         removed && stayedInPlaceAfterRemove && mappedRejectsLogical &&
-        mappedStillMovesPhysically && liveMapped && mappedOrder && gameAcceptsOneLauncher &&
+        mappedStillMovesPhysically && liveMapped && mappedOrder && noStaleMove && gameAcceptsOneLauncher &&
         rulesOk && rollback && selectiveApply && historyPersisted && undoOk &&
         gameRejectsUnsupportedAndSecond && disconnectPreservesAnchor &&
         offlineItemOriginIsDeferred && offlineAnchorSurvivesFenceMove &&
@@ -701,7 +805,7 @@ int wmain(int argc, wchar_t** argv) {
                << L", external-path=" << externalFullPathVisible
                << L", same-name-origins=" << persistedTwinOrigins
                << L", public-desktop=" << persistedPublic
-               << L", legacy-storage-migrated=" << legacyStoredItemMigrated
+               << L", legacy-storage-preserved=" << legacyStoragePreserved
                << L", stale-path-repaired=" << staleDesktopPathRepaired
                << L", shortcut-coalesced=" << shortcutMirrorCoalesced
                << L", persisted=" << (persistedLocked && persistedExternal)
