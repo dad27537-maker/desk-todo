@@ -251,34 +251,39 @@ int GetNearestItemIndex(const RECT& contentRect, POINT pt, size_t itemCount) {
     return (std::min)(static_cast<int>(itemCount), row * cols + col);
 }
 
-// 根据可见项计算插入索引（用于图标/列表模式重排序）
-int GetNearestVisibleItemIndex(const RECT& contentRect, POINT pt,
-                               const std::vector<DesktopItem>& items, FenceViewMode mode) {
-    // 统计可见项数量
-    int visibleCount = 0;
-    for (const auto& item : items) if (!item.filtered) ++visibleCount;
-    if (visibleCount == 0) return 0;
-
-    if (mode == FenceViewMode::List) {
-        // 列表模式：按 y 坐标计算行
-        const int rowHeight = LIST_ROW_HEIGHT;
-        const int relativeY = pt.y - contentRect.top - GRID_PADDING;
-        int row = (relativeY + rowHeight / 2) / rowHeight;
-        if (row < 0) row = 0;
-        if (row > visibleCount) row = visibleCount;
-        return row;
+// hitRect already includes search filtering and scrolling. Return an index
+// in the underlying sequence so hidden rows never shift a visible drop.
+int GetItemInsertionIndex(POINT pt, const std::vector<DesktopItem>& items,
+                          FenceViewMode mode, RECT* marker) {
+    const bool list = mode == FenceViewMode::List;
+    RECT anchor{};
+    int insertion = 0;
+    bool before = false;
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        if (items[i].filtered) continue;
+        anchor = items[i].hitRect;
+        if (list) {
+            before = pt.y < anchor.top + (anchor.bottom - anchor.top) / 2;
+        } else {
+            before = pt.y < anchor.top || (pt.y < anchor.bottom &&
+                pt.x < anchor.left + (anchor.right - anchor.left) / 2);
+        }
+        insertion = before ? i : i + 1;
+        if (before) break;
     }
-
-    // 图标模式
-    const int cols = GetIconColumnCount(contentRect, visibleCount);
-    const int stepX = GetIconCellWidth(contentRect, cols);
-    const int stepY = GetIconItemHeight(contentRect) + ITEM_SPACING;
-    const int relativeX = pt.x - contentRect.left - GRID_PADDING;
-    const int relativeY = pt.y - contentRect.top - GRID_PADDING;
-    int col = (std::clamp)((relativeX + stepX / 2) / stepX, 0, cols - 1);
-    int row = (std::max)(0, (relativeY + stepY / 2) / stepY);
-    int idx = row * cols + col;
-    return (std::clamp)(idx, 0, visibleCount);
+    if (marker) {
+        *marker = anchor;
+        if (!IsRectEmpty(&anchor)) {
+            if (list) {
+                marker->top = before ? anchor.top : anchor.bottom - 2;
+                marker->bottom = marker->top + 2;
+            } else {
+                marker->left = before ? anchor.left : anchor.right - 2;
+                marker->right = marker->left + 2;
+            }
+        }
+    }
+    return insertion;
 }
 
 POINT SnapPointToDesktopGrid(POINT pt) {

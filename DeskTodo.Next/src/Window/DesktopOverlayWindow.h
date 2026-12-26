@@ -4,6 +4,11 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <deque>
+#include "Services/AsyncFileMoveService.h"
+#include "Services/DesktopLayerSession.h"
+#include "Services/ExplorerDesktopDrop.h"
+#include "Services/WidgetHost.h"
 #include "Rendering/FenceRenderer.h"
 #include "Rendering/SnapRenderer.h"
 #include "Models/Fence.h"
@@ -20,6 +25,7 @@ class TodoWidgetWindow;
 class LanTransferWindow;
 class BlackHoleBackground;
 class ScreenshotTool;
+struct OleFileMoveCompletion;
 
 enum class FenceTitleControl {
     None,
@@ -76,6 +82,8 @@ public:
     void Destroy();
     void RequestRedraw();
     void ExecuteCommand(const std::wstring& command);
+    void WaitForFileMoves() { asyncFileMoves.Wait(); }
+    bool ReleasedDesktopItems() const { return desktopItemsReleased; }
 
     HWND Handle() const { return hwnd; }
 
@@ -83,7 +91,9 @@ private:
     class DropTarget;
 
     HWND hwnd = nullptr;
-    HWND desktopHostWindow = nullptr;
+    DesktopLayerSession desktopLayer;
+    WidgetHost widgetHost;
+    ExplorerDesktopDrop explorerDrop;
     FenceManager* fenceManager = nullptr;
     FenceRenderer renderer;
     SnapRenderer snapRenderer;
@@ -91,13 +101,38 @@ private:
     std::vector<SnapLine> currentSnapLines;
     std::unique_ptr<TooltipService> tooltipService;
     std::unique_ptr<FileMoveService> fileMoveService;
+    struct PendingFileMove {
+        AsyncFileMoveRequest request;
+        std::shared_ptr<OleFileMoveCompletion> oleCompletion;
+        std::shared_ptr<std::wstring> previousDropPath;
+        std::wstring sourceFenceId;
+        std::wstring targetFenceId;
+        POINT dropPoint{};
+        POINT desktopOrigin{};
+        bool hasDesktopOrigin = false;
+        bool positionOnDesktop = false;
+        MonitorService::MonitorRelativePoint desktopPlacement;
+        ULONGLONG topologyGeneration = 0;
+        RECT targetRect{};
+        FenceViewMode targetViewMode = FenceViewMode::Icon;
+        int targetScrollOffset = 0;
+        std::wstring targetSearchQuery;
+    };
+    AsyncFileMoveService asyncFileMoves;
+    std::deque<PendingFileMove> pendingFileMoves;
+    bool fileMoveCompletionActive = false;
+    bool exitAfterFileMoves = false;
     std::unique_ptr<DesktopIconLayoutService> desktopIconLayoutService;
     std::unique_ptr<PomodoroWidgetWindow> pomodoroWidget;
     std::unique_ptr<TodoWidgetWindow> todoWidget;
     std::unique_ptr<LanTransferWindow> lanTransferWidget;
     std::unique_ptr<BlackHoleBackground> blackHoleBackground;
     std::unique_ptr<ScreenshotTool> screenshotTool;
+    UINT screenshotHotkeyModifiers = 0;
+    UINT screenshotHotkeyVirtualKey = 0;
+    bool screenshotHotkeyRegistered = false;
     bool exitInProgress = false;
+    bool desktopItemsReleased = false;
     std::wstring displayTopologySignature;
     MonitorService::DisplayTopologySnapshot displayTopologySnapshot;
     MonitorService::DisplayTopologySnapshot topologyCandidate;
@@ -123,7 +158,9 @@ private:
     bool dropTargetRegistered = false;
     HWINEVENTHOOK desktopViewEventHook = nullptr;
     HWND watchedDesktopIconWindow = nullptr;
+    bool desktopViewReplaced = false;
     HANDLE showRunningInstanceEvent = nullptr;
+    HANDLE showInstanceWait = nullptr;
 
     HDC memDC = nullptr;
     HBITMAP memBitmap = nullptr;
@@ -133,6 +170,8 @@ private:
     ULONGLONG backbufferGeneration = 0;
     ULONGLONG completeFrameGeneration = 0;
     bool forceFullRedraw = true;
+    bool changingSurfaceBounds = false;
+    bool trackingMouseLeave = false;
     bool backbufferHasCompleteFrame = false;
     ULONGLONG lastRenderTick = 0;
     bool interactiveRedrawPending = false;
@@ -140,6 +179,24 @@ private:
     RECT previousInteractiveDirtyRect{};
     bool previousInteractiveDirtyValid = false;
     ULONGLONG lastDesktopLayoutSyncTick = 0;
+    ULONGLONG desktopDragQuietUntil = 0;
+    bool desktopReconcileScheduled = false;
+    bool desktopViewDirty = true;
+    bool clockOnlyFrame = false;
+    bool clockTimerActive = false;
+    ULONGLONG lastDesktopCheck = 0;
+    ULONGLONG lastTopologyProbe = 0;
+    bool slowLayerTimer = false;
+    void ReleaseOverlayBuffer();
+    ULONGLONG lastPassiveCapture = 0;
+    bool DesktopSyncAllowed() const;
+    bool nativeDesktopInputRegistered = false;
+    bool nativeDesktopMouseDown = false;
+    bool nativeDesktopMouseMoved = false;
+    bool nativeDesktopCapturePending = false;
+    int nativeDesktopCaptureAttempts = 0;
+    POINT nativeDesktopMouseStart{};
+    std::wstring nativeDesktopDragTopology;
 
     std::wstring hoverFenceId;
     std::wstring activeFenceId;
@@ -152,6 +209,8 @@ private:
     GhostIcon ghostIcon;
 
     std::wstring currentDropFenceId;
+    std::wstring externalDropFenceId;
+    POINT externalDropPoint{};
 
     std::wstring tooltipFenceId;
     int tooltipItemIndex = -1;
@@ -176,7 +235,10 @@ private:
     static constexpr UINT_PTR INTERACTIVE_REDRAW_TIMER_ID = 1010;
     static constexpr UINT_PTR DESKTOP_RECONCILE_TIMER_ID = 1011;
     static constexpr UINT_PTR SHOW_INSTANCE_TIMER_ID = 1012;
+    static constexpr UINT_PTR SURFACE_RETRY_TIMER_ID = 1016;
     static constexpr UINT_PTR CLOCK_TIMER_ID = 1013;
+    static constexpr UINT_PTR FILE_MOVE_TIMER_ID = 1014;
+    static constexpr UINT_PTR NATIVE_DESKTOP_CAPTURE_TIMER_ID = 1015;
     static constexpr int CARET_BLINK_MS = 530;
     static constexpr int ANIM_FRAME_MS = 16;
     static constexpr int BLACKHOLE_FRAME_MS = 33; // ~30 FPS
@@ -191,7 +253,10 @@ private:
     bool CreateTrayIcon(HINSTANCE hInst);
     void DestroyTrayIcon();
     void ShowTrayMenu();
-    void ShowFenceMenu(const std::wstring& fenceId, POINT pt);
+    void ShowFenceMenu(std::wstring fenceId, POINT pt);
+    void OrganizeDesktop(bool preview);
+    bool CanOrganize() const;
+    void UndoOrganization();
     void DissolveFence(const std::wstring& fenceId);
     bool RequestExit();
     bool ReleaseAllManagedFilesToDesktop();
@@ -199,14 +264,14 @@ private:
     void RestoreLayout();
     FenceTitleControl HitTestTitleControl(const Fence& fence, POINT pt) const;
     ResizeEdge HitTestResizeEdge(const Fence& fence, POINT pt) const;
-    std::wstring SelectFolder();
 
     bool EnsureBackbuffer(int w, int h);
     void ResetRenderResources();
     void ClearBackbufferRect(const RECT& localRect);
-    void AttachToDesktopHost(const RECT& virtualScreen);
-    bool PositionForVirtualScreen(const RECT& virtualScreen);
+    bool PlaceInDesktopLayer();
     void Render();
+    void ObserveNativeDesktopMouse(const RAWMOUSE& mouse);
+    void CaptureNativeDesktopDrop();
     void UpdateMovingFence(POINT pt);
     void CancelMove();
     void CancelItemDrag();
@@ -249,6 +314,9 @@ private:
     DropTargetInfo DetectDropTarget(POINT pt) const;
     bool DropItemToFence(const std::wstring& targetFenceId, POINT pt);
     bool DropItemToDesktop(POINT pt);
+    bool QueueFileMove(PendingFileMove move);
+    bool IsPendingFileMovePath(const std::wstring& path) const;
+    void ProcessFileMoves();
     bool MovePathWithConflictPrompt(const std::wstring& sourcePath,
                                     const std::wstring& targetDirectory,
                                     std::wstring* movedPath = nullptr,
@@ -258,11 +326,16 @@ private:
     std::wstring QueryDropFilePath(HDROP hDrop, UINT index);
     void OnDropFiles(HDROP hDrop);
     bool HandleDroppedPaths(const std::vector<std::wstring>& paths,
-                            POINT screenPoint);
+                            POINT screenPoint,
+                            std::shared_ptr<OleFileMoveCompletion> oleCompletion = {});
 
     // 设置窗口
     void ShowSettingsDialog();
-    void StartScreenshotCaptureSoon();
+    bool directTranslationCapture = false;
+    void StartScreenshotCaptureSoon(bool directTranslation=false, bool fromTray=false);
+    bool RegisterScreenshotHotkey();
+    void UnregisterScreenshotHotkey();
+    bool ReloadScreenshotHotkey();
 
     // 黑洞背景层
     void ToggleBlackHoleBackground();

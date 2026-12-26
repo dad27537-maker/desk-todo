@@ -10,6 +10,7 @@
 #include <commctrl.h>
 
 #include <algorithm>
+#include <climits>
 #include <cwctype>
 #include <filesystem>
 #include <mutex>
@@ -36,7 +37,9 @@ constexpr wchar_t NativeDesktopFreezeProperty[] =
     L"DeskTodo.Next.NativeDesktopFreeze";
 
 std::wstring PathKey(const std::wstring& path) {
-    std::wstring key = NormalizePathIdentity(path);
+    // Match the desktop entry itself. Resolving a junction through a file
+    // handle on every Shell callback can block on an unrelated target.
+    std::wstring key = std::filesystem::path(path).lexically_normal().wstring();
     std::transform(key.begin(), key.end(), key.begin(), towlower);
     return key;
 }
@@ -80,9 +83,14 @@ std::vector<std::wstring> SuppressedPathSnapshot() {
 }
 
 bool ReplaceOfflineMonitorPaths(
-    std::unordered_set<std::wstring> replacement) {
+    std::unordered_set<std::wstring> replacement,
+    std::vector<std::wstring>& returning) {
     std::lock_guard<std::mutex> lock(suppressedDesktopPathsMutex);
     if (replacement == offlineMonitorDesktopPaths) return false;
+    for (const auto& old : offlineMonitorDesktopPaths) {
+        if (!replacement.count(old) && !suppressedDesktopPaths.count(old))
+            returning.push_back(old);
+    }
     offlineMonitorDesktopPaths = std::move(replacement);
     return true;
 }
@@ -377,7 +385,10 @@ bool EnsureDesktopPathFilter(IFolderView* folderView, HWND viewWindow,
             SUCCEEDED(filterSite->SetFilter(desktopPathFilter.Get()));
     }
 
-    UninstallDesktopPathFilter();
+    // Explorer may return a new COM proxy for the same desktop HWND. Never
+    // clear its live filter between bindings: even a short SetFilter(nullptr)
+    // window can expose the entire group before the next timer tick.
+    if (installedDesktopFilterWindow != viewWindow) UninstallDesktopPathFilter();
     if (!desktopPathFilter) {
         desktopPathFilter.Attach(new (std::nothrow) DesktopPathFilter());
     }
@@ -420,11 +431,10 @@ bool TryFindDesktopChild(IFolderView* folderView, const std::wstring& path,
 
     // Fast path for the overwhelmingly common unambiguous leaf name.
     std::wstring fileName = std::filesystem::path(path).filename().wstring();
-    ULONG eaten = 0;
     ULONG attributes = 0;
     PITEMID_CHILD parsed = nullptr;
     if (!fileName.empty() && SUCCEEDED(desktopFolder->ParseDisplayName(
-            nullptr, nullptr, fileName.data(), &eaten, &parsed, &attributes)) && parsed) {
+            nullptr, nullptr, fileName.data(), nullptr, &parsed, &attributes)) && parsed) {
         if (childMatchesPath(parsed)) {
             *childOut = parsed;
             return true;
@@ -507,21 +517,12 @@ bool IsDesktopViewPositionVisible(HWND listView, POINT position) {
            position.y < kClearlyParkedCoordinate;
 }
 
-bool IsPathVisibleInDesktopView(IFolderView* folderView,
-                                HWND listView,
-                                const std::wstring& path) {
-    if (!folderView || !listView || !IsWindow(listView)) return false;
-    PITEMID_CHILD child = nullptr;
-    if (!TryFindDesktopChild(folderView, path, &child) || !child) {
-        // A filter may already have excluded this item from the view.
-        return false;
-    }
-
-    POINT position{};
-    const bool visible = SUCCEEDED(folderView->GetItemPosition(child, &position)) &&
-                         IsDesktopViewPositionVisible(listView, position);
-    CoTaskMemFree(child);
-    return visible;
+void NotifyDesktopChildAdded(const std::wstring& path) {
+    if (ContainsHiddenPath(path)) return;
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return;
+    SHChangeNotify((attributes & FILE_ATTRIBUTE_DIRECTORY) ? SHCNE_MKDIR : SHCNE_CREATE,
+                   SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path.c_str(), nullptr);
 }
 
 bool HidePathFromDesktopView(IFolderView* folderView,
@@ -537,6 +538,7 @@ bool HidePathFromDesktopView(IFolderView* folderView,
 
     POINT currentPosition{};
     RECT clientRect{};
+    GetClientRect(listView, &clientRect);
     const bool positioned = SUCCEEDED(
         folderView->GetItemPosition(child, &currentPosition));
     if (!positioned || !IsDesktopViewPositionVisible(listView, currentPosition)) {
@@ -593,6 +595,17 @@ bool HidePathFromDesktopView(IFolderView* folderView,
     return false;
 }
 
+
+bool HideVisibleDesktopPaths(IFolderView* view, HWND list,
+                             const std::vector<std::wstring>& paths) {
+    bool success = true;
+    for (const auto& path : paths) {
+        if (ContainsHiddenPath(path) && !HidePathFromDesktopView(view, list, path))
+            success = false;
+    }
+    return success;
+}
+
 POINT PhysicalScreenToLogicalPoint(HWND hwnd, POINT point) {
     if (hwnd && IsWindow(hwnd)) {
         PhysicalToLogicalPointForPerMonitorDPI(hwnd, &point);
@@ -627,62 +640,34 @@ int ReadDesktopLogicalIconSize() {
     return (std::max)(8, static_cast<int>(iconSize));
 }
 
-POINT FindNearestEmptyDesktopPoint(IFolderView* folderView,
-                                   PCUITEMID_CHILD movingChild,
-                                   HWND listView,
-                                   POINT desiredPoint,
-                                   int iconSize) {
-    // desiredPoint is already pre-snapped by SnapPointToDesktopGrid (physical)
-    // then converted to logical client coords. Do NOT re-snap here — re-snapping
-    // with folderView->GetSpacing() can land on a different cell than the ghost
-    // preview showed, causing visible "错位" (misalignment) on drop.
-    POINT spacing{ 112, 112 };
-    if (!folderView || FAILED(folderView->GetSpacing(&spacing))) {
-        SystemParametersInfoW(SPI_ICONHORIZONTALSPACING, 0, &spacing.x, 0);
-        SystemParametersInfoW(SPI_ICONVERTICALSPACING, 0, &spacing.y, 0);
-    }
-    spacing.x = (std::max)(1L, spacing.x);
-    spacing.y = (std::max)(1L, spacing.y);
-
-    POINT snapped = ClampDesktopClientPoint(listView, desiredPoint, iconSize);
-
-    int itemCount = 0;
-    std::unordered_set<unsigned long long> occupied;
-    if (SUCCEEDED(folderView->ItemCount(SVGIO_ALLVIEW, &itemCount))) {
-        occupied.reserve(static_cast<size_t>((std::max)(0, itemCount)));
-        for (int i = 0; i < itemCount; ++i) {
-            PITEMID_CHILD child = nullptr;
-            if (FAILED(folderView->Item(i, &child)) || !child) continue;
-
-            const bool isMovingItem = movingChild && ILIsEqual(child, movingChild);
-            POINT existing{};
-            if (!isMovingItem && SUCCEEDED(folderView->GetItemPosition(child, &existing))) {
-                const auto key = (static_cast<unsigned long long>(static_cast<DWORD>(existing.x)) << 32) |
-                                 static_cast<DWORD>(existing.y);
-                occupied.insert(key);
-            }
-            CoTaskMemFree(child);
-        }
-    }
-
-    auto keyOf = [](POINT point) {
-        return (static_cast<unsigned long long>(static_cast<DWORD>(point.x)) << 32) |
-               static_cast<DWORD>(point.y);
+bool FindNearestEmptyDesktopPoint(IFolderView* folderView, PCUITEMID_CHILD movingChild,
+                                  HWND listView, HMONITOR target, POINT desiredPoint,
+                                  int iconSize, POINT& result) {
+    MONITORINFO monitor{sizeof(monitor)};
+    POINT spacing{};
+    int count = 0;
+    if (!GetMonitorInfoW(target, &monitor) || FAILED(folderView->GetSpacing(&spacing)) ||
+        FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count))) return false;
+    auto toClient = [&](LONG x, LONG y) {
+        POINT point = PhysicalScreenToLogicalPoint(listView, {x, y});
+        ScreenToClient(listView, &point);
+        return point;
     };
-    if (occupied.find(keyOf(snapped)) == occupied.end()) return snapped;
-
-    for (int radius = 1; radius <= 64; ++radius) {
-        for (int dy = -radius; dy <= radius; ++dy) {
-            for (int dx = -radius; dx <= radius; ++dx) {
-                if ((std::max)(std::abs(dx), std::abs(dy)) != radius) continue;
-                POINT candidate{ snapped.x + dx * spacing.x,
-                                 snapped.y + dy * spacing.y };
-                candidate = ClampDesktopClientPoint(listView, candidate, iconSize);
-                if (occupied.find(keyOf(candidate)) == occupied.end()) return candidate;
-            }
-        }
+    const auto first = toClient(monitor.rcWork.left, monitor.rcWork.top);
+    const auto last = toClient(monitor.rcWork.right, monitor.rcWork.bottom);
+    std::vector<POINT> occupied;
+    for (int i = 0; i < count; ++i) {
+        PITEMID_CHILD child = nullptr;
+        if (FAILED(folderView->Item(i, &child)) || !child) return false;
+        const bool moving = ILIsEqual(child, movingChild);
+        POINT current{};
+        const bool found = moving || SUCCEEDED(folderView->GetItemPosition(child, &current));
+        CoTaskMemFree(child);
+        if (!found) return false;
+        if (!moving) occupied.push_back(current);
     }
-    return snapped;
+    return DesktopShellService::FindFreeCell({first.x, first.y, last.x, last.y},
+        desiredPoint, spacing, iconSize, occupied, result);
 }
 
 // Snap a listview-client-coord point to the desktop icon grid using the SAME
@@ -690,7 +675,7 @@ POINT FindNearestEmptyDesktopPoint(IFolderView* folderView,
 // single source of truth for "where will the icon actually land" — both the
 // ghost preview (via DesktopShellService::SnapPointToDesktopGrid) and the final
 // placement (via PositionPathOnDesktop) call this, so they can never disagree.
-POINT SnapClientPointToDesktopGrid(IFolderView* folderView, POINT clientPoint) {
+POINT SnapClientPointToDesktopGrid(IFolderView* folderView, HWND list, POINT clientPoint) {
     POINT spacing{ 112, 112 };
     if (!folderView || FAILED(folderView->GetSpacing(&spacing))) {
         SystemParametersInfoW(SPI_ICONHORIZONTALSPACING, 0, &spacing.x, 0);
@@ -699,18 +684,71 @@ POINT SnapClientPointToDesktopGrid(IFolderView* folderView, POINT clientPoint) {
     spacing.x = (std::max)(1L, spacing.x);
     spacing.y = (std::max)(1L, spacing.y);
 
-    auto snapAxis = [](int value, int step) {
-        const int rounded = value >= 0
-            ? (value + step / 2) / step
-            : (value - step / 2) / step;
-        return rounded * step;
+    auto monitorAt = [&](POINT p) {
+        ClientToScreen(list, &p);
+        LogicalToPhysicalPointForPerMonitorDPI(list, &p);
+        return MonitorFromPoint(p, MONITOR_DEFAULTTONULL);
     };
-    clientPoint.x = snapAxis(clientPoint.x, spacing.x);
-    clientPoint.y = snapAxis(clientPoint.y, spacing.y);
-    return clientPoint;
+    // The grid is commonly inset by ~20px at 150% DPI. Sample an actual
+    // visible cell on the target monitor and reuse it during mouse movement.
+    struct Sample { HWND view{}; HMONITOR monitor{}; POINT origin{}; ULONGLONG expires{}; };
+    static thread_local Sample sample;
+    auto monitor = monitorAt(clientPoint);
+    const auto now = GetTickCount64();
+    if (sample.view != list || sample.monitor != monitor || now >= sample.expires) {
+        sample = {list, monitor, {}, now + 1200};
+        int count = 0;
+        if (monitor && folderView && SUCCEEDED(folderView->ItemCount(SVGIO_ALLVIEW, &count))) {
+            for (int i = 0; i < count; ++i) {
+                PITEMID_CHILD item = nullptr;
+                if (FAILED(folderView->Item(i, &item)) || !item) continue;
+                POINT point{};
+                bool ok = SUCCEEDED(folderView->GetItemPosition(item, &point));
+                CoTaskMemFree(item);
+                if (ok && monitorAt(point) == monitor) { sample.origin = point; break; }
+            }
+        }
+    }
+    return DesktopShellService::SnapToCell(clientPoint, sample.origin, spacing);
 }
 
 } // namespace
+
+POINT DesktopShellService::SnapToCell(POINT point, POINT origin, POINT spacing) {
+    auto axis = [](LONG value, LONG start, LONG step) {
+        if (step <= 0) return value;
+        const LONG delta = value - start;
+        return start + (delta + (delta < 0 ? -step / 2 : step / 2)) / step * step;
+    };
+    return {axis(point.x, origin.x, spacing.x), axis(point.y, origin.y, spacing.y)};
+}
+
+bool DesktopShellService::FindFreeCell(RECT work, POINT desired, POINT spacing, int iconSize,
+    const std::vector<POINT>& occupied, POINT& result) {
+    if (spacing.x < 16 || spacing.y < 16 || iconSize <= 0) return false;
+    auto key = [](POINT p) {
+        return (static_cast<unsigned long long>(static_cast<DWORD>(p.x)) << 32) |
+               static_cast<DWORD>(p.y);
+    };
+    std::unordered_set<unsigned long long> taken;
+    for (auto point : occupied) taken.insert(key(SnapToCell(point, desired, spacing)));
+    // Search grid cells inside the drop screen only. Clamping a neighbour
+    // at a monitor edge creates a new pixel key for an already occupied cell.
+    const LONG left = work.left + ((desired.x - work.left) % spacing.x + spacing.x) % spacing.x;
+    const LONG top = work.top + ((desired.y - work.top) % spacing.y + spacing.y) % spacing.y;
+    long long best = LLONG_MAX;
+    for (LONG x = left; x + iconSize <= work.right; x += spacing.x) {
+        for (LONG y = top; y + iconSize <= work.bottom; y += spacing.y) {
+            const long long dx = x - desired.x, dy = y - desired.y;
+            const auto distance = dx * dx + dy * dy;
+            if (distance >= best || taken.count(key({x,y}))) continue;
+            result = {x,y};
+            best = distance;
+            if (!best) return true;
+        }
+    }
+    return best != LLONG_MAX;
+}
 
 POINT DesktopShellService::SnapPointToDesktopGrid(POINT pt) {
     // Cache the desktop listview handle briefly — this runs on every mouse-move
@@ -777,10 +815,10 @@ POINT DesktopShellService::SnapPointToDesktopGrid(POINT pt) {
     ComPtr<IFolderView> folderView;
     HWND dummy = nullptr;
     if (TryGetDesktopFolderView(folderView, dummy) && folderView) {
-        client = SnapClientPointToDesktopGrid(folderView.Get(), client);
+        client = SnapClientPointToDesktopGrid(folderView.Get(), listView, client);
     }
 
-    // Clamp in client coords (same logic as FindNearestEmptyDesktopPoint).
+    // Clamp the preview in client coordinates.
     const int logicalIconSize = ReadDesktopLogicalIconSize();
     client = ClampDesktopClientPoint(listView, client, logicalIconSize);
 
@@ -792,19 +830,15 @@ POINT DesktopShellService::SnapPointToDesktopGrid(POINT pt) {
     return physical;
 }
 
-bool DesktopShellService::PositionPathOnDesktop(const std::wstring& path, POINT physicalScreenPoint) {
+bool DesktopShellService::PositionPathOnDesktop(const std::wstring& path, POINT physicalScreenPoint,
+                                               bool snapToGrid) {
     // physicalScreenPoint is the desired icon TOP-LEFT in physical screen coords.
     if (path.empty()) {
         return false;
     }
 
-    const std::wstring desktopDirectory = std::filesystem::path(path).parent_path().wstring();
-    // Non-blocking: let the retry loop (6x25ms) handle shell refresh.
-    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW,
-                   desktopDirectory.c_str(), nullptr);
-
     const int logicalIconSize = ReadDesktopLogicalIconSize();
-
+    const auto target = MonitorFromPoint(physicalScreenPoint, MONITOR_DEFAULTTONEAREST);
     bool positioned = false;
     // Reduced from 12x50ms=600ms to 6x25ms=150ms max. The shell usually picks
     // up the new file within the first retry; the loop only blocks when the
@@ -824,22 +858,25 @@ bool DesktopShellService::PositionPathOnDesktop(const std::wstring& path, POINT 
                 ScreenToClient(listView, &clientPoint);
             }
 
-            // Re-snap in client coords using IFolderView::GetSpacing() — the
-            // SAME grid the ghost preview used (via SnapPointToDesktopGrid).
-            // This guarantees the icon lands exactly on the cell the user saw,
-            // even if physical→client rounding introduced a sub-pixel offset.
-            clientPoint = SnapClientPointToDesktopGrid(folderView.Get(), clientPoint);
+            // Snap once in Explorer's own coordinate system. The target
+            // monitor was captured before rounding across a screen edge.
+            if (snapToGrid)
+                clientPoint = SnapClientPointToDesktopGrid(folderView.Get(), listView, clientPoint);
 
             PCUITEMID_CHILD items[1]{ child };
-            POINT points[1]{ FindNearestEmptyDesktopPoint(
-                folderView.Get(), items[0], listView, clientPoint, logicalIconSize) };
+            POINT points[1]{};
+            if (!FindNearestEmptyDesktopPoint(
+                    folderView.Get(), child, listView, target, clientPoint, logicalIconSize, points[0])) {
+                CoTaskMemFree(child);
+                return false;
+            }
             const bool requested = SUCCEEDED(folderView->SelectAndPositionItems(
-                1, items, points, SVSI_POSITIONITEM | SVSI_SELECT | SVSI_FOCUSED));
+                1, items, points, SVSI_POSITIONITEM));
             POINT actual{};
             RECT clientRect{};
             positioned = requested &&
                 SUCCEEDED(folderView->GetItemPosition(child, &actual)) &&
-                GetClientRect(listView, &clientRect) && PtInRect(&clientRect, actual);
+                listView && GetClientRect(listView, &clientRect) && PtInRect(&clientRect, actual);
             CoTaskMemFree(child);
         }
 
@@ -848,22 +885,12 @@ bool DesktopShellService::PositionPathOnDesktop(const std::wstring& path, POINT 
         }
     }
 
-    if (positioned) {
-        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW,
-                       desktopDirectory.c_str(), nullptr);
-    }
     return positioned;
 }
 
 bool DesktopShellService::RestorePathToDesktopPosition(
     const std::wstring& path, POINT physicalScreenPoint) {
-    for (int attempt = 0; attempt < 10; ++attempt) {
-        if (TryRestorePathToDesktopPosition(path, physicalScreenPoint)) {
-            return true;
-        }
-        Sleep(25);
-    }
-    return false;
+    return PositionPathOnDesktop(path, physicalScreenPoint, false);
 }
 
 bool DesktopShellService::TryRestorePathToDesktopPosition(
@@ -934,6 +961,136 @@ bool DesktopShellService::GetPathPositionOnDesktop(const std::wstring& path,
     return true;
 }
 
+bool DesktopShellService::TryRestoreDesktopPositions(
+    const std::vector<std::pair<std::wstring, POINT>>& positions) {
+    if (positions.empty()) return true;
+    ComPtr<IFolderView> folderView;
+    HWND listView = nullptr;
+    if (!TryGetDesktopFolderView(folderView, listView) || !folderView || !listView) return false;
+
+    std::vector<PCUITEMID_CHILD> children;
+    std::vector<POINT> points;
+    children.reserve(positions.size());
+    points.reserve(positions.size());
+    bool allFound = true;
+    for (const auto& position : positions) {
+        PITEMID_CHILD child = nullptr;
+        if (!TryFindDesktopChild(folderView.Get(), position.first, &child) || !child) {
+            allFound = false;
+            continue;
+        }
+        POINT point = PhysicalScreenToLogicalPoint(listView, position.second);
+        ScreenToClient(listView, &point);
+        children.push_back(child);
+        points.push_back(point);
+    }
+    const bool requested = !children.empty() && SUCCEEDED(folderView->SelectAndPositionItems(
+        static_cast<UINT>(children.size()), children.data(), points.data(), SVSI_POSITIONITEM));
+    for (auto child : children) CoTaskMemFree(const_cast<PITEMID_CHILD>(child));
+    // The caller verifies actual positions on later timer ticks. A successful
+    // COM return alone does not mean Explorer has finished its layout pass.
+    return requested && allFound;
+}
+
+bool DesktopShellService::ReadDesktopPositions(std::vector<std::pair<std::wstring, POINT>>& positions) {
+    positions.clear();
+    ComPtr<IFolderView> view;
+    ComPtr<IShellFolder> folder;
+    HWND list{};
+    int count = 0;
+    if (!TryGetDesktopFolderView(view, list) || !view || !list ||
+        FAILED(view->GetFolder(IID_PPV_ARGS(&folder))) ||
+        FAILED(view->ItemCount(SVGIO_ALLVIEW, &count))) return false;
+    for (int i = 0; i < count; ++i) {
+        PITEMID_CHILD child{};
+        if (FAILED(view->Item(i, &child)) || !child) return false;
+        ComPtr<IShellItem> item;
+        PWSTR name{};
+        POINT point{};
+        if (SUCCEEDED(SHCreateItemWithParent(nullptr, folder.Get(), child, IID_PPV_ARGS(&item))) &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name)) && name &&
+            !ContainsHiddenPath(name) && SUCCEEDED(view->GetItemPosition(child, &point)) &&
+            IsDesktopViewPositionVisible(list, point) && ClientToScreen(list, &point)) {
+            LogicalToPhysicalPointForPerMonitorDPI(list, &point);
+            positions.emplace_back(name, point);
+        }
+        CoTaskMemFree(name);
+        CoTaskMemFree(child);
+    }
+    int after = 0;
+    return SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW, &after)) && after == count;
+}
+
+bool DesktopShellService::GetDesktopDropTarget(IDropTarget** target) {
+    if (!target) return false;
+    *target = nullptr;
+    ComPtr<IFolderView> folderView;
+    ComPtr<IShellView> shellView;
+    HWND list{};
+    if (TryGetDesktopFolderView(folderView, list) && SUCCEEDED(folderView.As(&shellView)) &&
+        SUCCEEDED(shellView->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(target))) && *target)
+        return true;
+    ComPtr<IShellItem> desktop;
+    const auto path = GetUserDesktopPath();
+    return !path.empty() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+        IID_PPV_ARGS(&desktop))) && SUCCEEDED(desktop->BindToHandler(nullptr,
+        BHID_SFUIObject, IID_PPV_ARGS(target))) && *target;
+}
+
+bool DesktopShellService::ReadDesktopGrid(POINT& spacing, std::vector<POINT>& occupied, bool forHitTest) {
+    ComPtr<IFolderView> view;
+    HWND list = nullptr;
+    int count = 0;
+    if (!TryGetDesktopFolderView(view, list) || !view || !list ||
+        (!forHitTest && view->GetAutoArrange() == S_OK) || FAILED(view->GetSpacing(&spacing)) ||
+        FAILED(view->ItemCount(SVGIO_ALLVIEW, &count))) return false;
+    auto physical = [&](POINT p) {
+        ClientToScreen(list, &p);
+        LogicalToPhysicalPointForPerMonitorDPI(list, &p);
+        return p;
+    };
+    POINT origin = physical({}), step = physical(spacing);
+    spacing = {step.x - origin.x, step.y - origin.y};
+    if (spacing.x < 16 || spacing.y < 16) return false;
+    occupied.clear();
+    for (int i = 0; i < count; ++i) {
+        PITEMID_CHILD child = nullptr;
+        if (FAILED(view->Item(i, &child)) || !child) return false;
+        POINT point{};
+        const auto hr = view->GetItemPosition(child, &point);
+        CoTaskMemFree(child);
+        if (FAILED(hr)) return false;
+        if (IsDesktopViewPositionVisible(list, point)) occupied.push_back(physical(point));
+    }
+    return true;
+}
+
+std::vector<std::wstring> DesktopShellService::GetSelectedDesktopPaths() {
+    std::vector<std::wstring> paths;
+    ComPtr<IFolderView> view;
+    HWND window = nullptr;
+    ComPtr<IShellFolder> folder;
+    ComPtr<IEnumIDList> selection;
+    if (!TryGetDesktopFolderView(view, window) || !view ||
+        FAILED(view->GetFolder(IID_PPV_ARGS(&folder))) ||
+        FAILED(view->Items(SVGIO_SELECTION, IID_PPV_ARGS(&selection))) ||
+        !selection) return paths;
+    PITEMID_CHILD child = nullptr;
+    while (selection->Next(1, &child, nullptr) == S_OK) {
+        ComPtr<IShellItem> item;
+        PWSTR path = nullptr;
+        if (SUCCEEDED(SHCreateItemWithParent(nullptr, folder.Get(), child,
+                IID_PPV_ARGS(&item))) &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+            paths.emplace_back(path);
+        }
+        if (path) CoTaskMemFree(path);
+        CoTaskMemFree(child);
+        child = nullptr;
+    }
+    return paths;
+}
+
 HWND DesktopShellService::GetNativeDesktopIconWindow() {
     ComPtr<IFolderView> folderView;
     HWND listView = nullptr;
@@ -965,7 +1122,7 @@ bool DesktopShellService::BeginNativeDesktopUpdate() {
     // Explorer builds cross-process WM_SETREDRAW can remove WS_VISIBLE and
     // leave every desktop icon blank. Suppression is performed per item by
     // the folder filter and RemoveObject instead.
-    return GetNativeDesktopIconWindow() != nullptr;
+    return true;
 }
 
 void DesktopShellService::EndNativeDesktopUpdate() {
@@ -1012,6 +1169,7 @@ bool DesktopShellService::SetPathSuppressedOnDesktop(
 
     if (!suppressed) {
         RemoveSuppressedPathKey(key);
+        if (ContainsHiddenPath(path)) return true; // Still on a disconnected monitor.
         const DWORD attributes = GetFileAttributesW(path.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
             if (!HasSuppressedPaths()) UninstallDesktopPathFilter();
@@ -1033,7 +1191,11 @@ bool DesktopShellService::SetPathSuppressedOnDesktop(
         // The installed filter reads suppressedDesktopPaths dynamically. Keep
         // it for remaining logical members, or remove it before restoring the
         // final member.
-        EnsureDesktopPathFilter(folderView.Get(), viewWindow, filterSite.Get());
+        if (!HasSuppressedPaths()) {
+            UninstallDesktopPathFilter();
+        } else if (!installedDesktopFilterSite || installedDesktopFilterWindow != viewWindow) {
+            EnsureDesktopPathFilter(folderView.Get(), viewWindow, filterSite.Get());
+        }
 
         bool restoredToDesktopView = false;
         if (IsPathPresentInDesktopView(folderView.Get(), path)) {
@@ -1054,12 +1216,10 @@ bool DesktopShellService::SetPathSuppressedOnDesktop(
         }
 
         if (!restoredToDesktopView) {
-            ComPtr<IShellView> shellView;
-            if (SUCCEEDED(folderView.As(&shellView)) && shellView) {
-                shellView->Refresh();
-            }
+            // Some Explorer builds do not expose AddObject. Notify only the
+            // child being returned, never re-enumerate the desktop directory.
+            NotifyDesktopChildAdded(path);
         }
-        ReconcileSuppressedDesktopPaths();
         // Visibility is finalized by the following positioning call or the
         // next Shell notification. Avoid a synchronous 200 ms polling loop on
         // the pointer-up path.
@@ -1089,11 +1249,7 @@ bool DesktopShellService::SetPathSuppressedOnDesktop(
     EnsureDesktopPathFilter(
         folderView.Get(), listView, filterSite.Get());
 
-    // Remove the current native entry immediately using this exact PIDL. On
-    // Explorer builds that do not expose IShellFolderView::RemoveObject, the
-    // fallback parks the same PIDL outside the list-view viewport. It never
-    // sends a numeric LVM_DELETEITEM and never refreshes the whole desktop.
-    HidePathFromDesktopView(folderView.Get(), listView, path);
+    HideVisibleDesktopPaths(folderView.Get(), listView, {path});
     // The valid path is now durably queued even if Explorer is between views.
     // Reconciliation will retry without making the drag operation fail.
     return true;
@@ -1103,9 +1259,12 @@ bool DesktopShellService::IsPathSuppressedOnDesktop(const std::wstring& path) {
     const std::wstring key = PathKey(path);
     if (!ContainsSuppressedPathKey(key)) return false;
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        RemoveSuppressedPathKey(key);
-        if (!HasSuppressedPaths()) UninstallDesktopPathFilter();
-        return false;
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            RemoveSuppressedPathKey(key);
+            if (!HasSuppressedPaths()) UninstallDesktopPathFilter();
+            return false;
+        }
     }
     // This query is used from layout and timer hot paths. Membership in the
     // suppression set is the source of truth; COM view verification is done
@@ -1126,7 +1285,8 @@ bool DesktopShellService::SetOfflineMonitorDesktopPaths(
         replacement.insert(PathKey(path));
     }
 
-    if (!ReplaceOfflineMonitorPaths(std::move(replacement))) {
+    std::vector<std::wstring> returning;
+    if (!ReplaceOfflineMonitorPaths(std::move(replacement), returning)) {
         // The periodic reconciliation pass handles an Explorer view rebuild.
         return true;
     }
@@ -1146,8 +1306,9 @@ bool DesktopShellService::SetOfflineMonitorDesktopPaths(
     if (!TryGetDesktopFolderView(
             folderView, listView, nullptr, &filterSite) ||
         !folderView || !listView) {
-        // The replacement set is already committed. A later timer pass will
-        // bind the new Explorer desktop view and apply it.
+        // The filter may be between views. Send the returning paths now
+        // because the next pass will see an already committed offline set.
+        for (const auto& path : returning) NotifyDesktopChildAdded(path);
         return true;
     }
 
@@ -1158,17 +1319,20 @@ bool DesktopShellService::SetOfflineMonitorDesktopPaths(
         UninstallDesktopPathFilter();
     }
 
-    // Re-enumerate once so paths whose monitor returned become visible again.
-    // The active filter still excludes logical members and paths belonging to
-    // monitors that remain offline.
-    ComPtr<IShellView> shellView;
-    if (SUCCEEDED(folderView.As(&shellView)) && shellView) {
-        shellView->Refresh();
+    // Refreshing the entire view on a display change would also unhide every
+    // logical member on Explorer versions without IFolderFilterSite.
+    for (const auto& path : returning) {
+        if (!IsPathPresentInDesktopView(folderView.Get(), path))
+            NotifyDesktopChildAdded(path);
     }
-    return ReconcileSuppressedDesktopPaths();
+    return HideVisibleDesktopPaths(folderView.Get(), listView, SuppressedPathSnapshot());
 }
 
 bool DesktopShellService::ReconcileSuppressedDesktopPaths() {
+    static thread_local bool running = false;
+    if (running) return false;
+    struct Reset { bool& flag; ~Reset() { flag = false; } } guard{running};
+    running = true;
     auto paths = SuppressedPathSnapshot();
     if (paths.empty()) {
         UninstallDesktopPathFilter();
@@ -1176,9 +1340,10 @@ bool DesktopShellService::ReconcileSuppressedDesktopPaths() {
     }
 
     for (const auto& path : paths) {
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ||
-            !IsDesktopFilesystemPath(path)) {
-            RemoveSuppressedPathKey(PathKey(path));
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+                RemoveSuppressedPathKey(path);
         }
     }
     paths = SuppressedPathSnapshot();
@@ -1196,7 +1361,7 @@ bool DesktopShellService::ReconcileSuppressedDesktopPaths() {
         return false;
     }
 
-    const bool filterInstalled = EnsureDesktopPathFilter(
+    EnsureDesktopPathFilter(
         folderView.Get(), listView, filterSite.Get());
 
     struct NativeDesktopUpdateGuard {
@@ -1208,22 +1373,24 @@ bool DesktopShellService::ReconcileSuppressedDesktopPaths() {
         }
     } updateGuard;
 
-    // Reconcile by exact PIDL and park only members that are currently visible.
-    // This is intentionally idempotent: a parked member is already outside the
-    // viewport on the next timer tick, so the desktop is not refreshed forever.
-    for (const auto& path : paths) {
-        if (IsPathVisibleInDesktopView(folderView.Get(), listView, path)) {
-            HidePathFromDesktopView(folderView.Get(), listView, path);
-        }
+    // Explorer can reintroduce a single folder during a rename or change
+    // notification. Enumerate the current view once, then only touch exact
+    // matching paths. Do not re-parse every hidden item on each callback.
+    ComPtr<IShellItemArray> visible;
+    DWORD count = 0;
+    if (FAILED(folderView->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&visible))) ||
+        !visible || FAILED(visible->GetCount(&count)))
+        return HideVisibleDesktopPaths(folderView.Get(), listView, paths);
+    std::vector<std::wstring> leaked;
+    for (DWORD i = 0; i < count; ++i) {
+        ComPtr<IShellItem> item;
+        PWSTR name = nullptr;
+        if (SUCCEEDED(visible->GetItemAt(i, &item)) && item &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name)) &&
+            name && ContainsHiddenPath(name)) leaked.emplace_back(name);
+        CoTaskMemFree(name);
     }
-
-    if (listView && IsWindow(listView)) {
-        RedrawWindow(
-            listView, nullptr, nullptr,
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN |
-            RDW_UPDATENOW | RDW_ERASENOW);
-    }
-    return filterInstalled;
+    return HideVisibleDesktopPaths(folderView.Get(), listView, leaked);
 }
 
 void DesktopShellService::ForgetPathSuppression(const std::wstring& path) {
@@ -1255,7 +1422,10 @@ std::wstring DesktopShellService::DiagnoseDesktopView(const std::wstring& path) 
     ComPtr<IFolderView> folderView;
     HWND listView = nullptr;
     DesktopViewDiscovery discovery;
-    const bool viewFound = TryGetDesktopFolderView(folderView, listView, &discovery);
+    ComPtr<IFolderFilterSite> discoveredSite;
+    const bool viewFound = TryGetDesktopFolderView(folderView, listView, &discovery, &discoveredSite);
+    ComPtr<IShellFolderView> legacyView;
+    if (folderView) folderView.As(&legacyView);
 
     ComPtr<IShellView> shellView;
     ComPtr<IFolderFilterSite> viewFilterSite;
@@ -1294,16 +1464,39 @@ std::wstring DesktopShellService::DiagnoseDesktopView(const std::wstring& path) 
            << L" folder-view-hr=0x" << static_cast<unsigned long>(discovery.folderView)
            << L" get-window-hr=0x" << static_cast<unsigned long>(discovery.viewWindow)
            << std::dec << L" view=" << viewFound
+           << L" filter-site=" << (discoveredSite != nullptr)
+           << L" legacy-view=" << (legacyView != nullptr)
            << L" listview=" << (listView && IsWindow(listView))
            << L" folder-hr=0x" << std::hex << static_cast<unsigned long>(folderHr)
            << L" parse-relative-hr=0x" << static_cast<unsigned long>(parseNameHr)
            << L" position-relative-hr=0x" << static_cast<unsigned long>(positionHr)
            << L" view-filter-site-hr=0x" << static_cast<unsigned long>(viewFilterHr)
            << L" shell-filter-site-hr=0x" << static_cast<unsigned long>(shellFilterHr);
+    if (SUCCEEDED(positionHr)) {
+        POINT origin{};
+        ClientToScreen(listView, &origin);
+        POINT physical = itemPosition;
+        ClientToScreen(listView, &physical);
+        LogicalToPhysicalPointForPerMonitorDPI(listView, &physical);
+        POINT spacing{};
+        folderView->GetSpacing(&spacing);
+        ComPtr<IFolderView2> view2;
+        DWORD flags = 0;
+        if (SUCCEEDED(folderView.As(&view2))) view2->GetCurrentFolderFlags(&flags);
+        output << std::dec << L" raw-position=" << itemPosition.x << L"," << itemPosition.y
+               << L" view-origin=" << origin.x << L"," << origin.y
+               << L" physical-position=" << physical.x << L"," << physical.y
+               << L" spacing=" << spacing.x << L"," << spacing.y
+               << L" folder-flags=0x" << std::hex << flags;
+    }
     return output.str();
 }
 
 void DesktopShellService::RefreshDesktop() {
+    if (HasSuppressedPaths()) {
+        ReconcileSuppressedDesktopPaths();
+        return;
+    }
     struct NativeDesktopUpdateGuard {
         NativeDesktopUpdateGuard() {
             DesktopShellService::BeginNativeDesktopUpdate();

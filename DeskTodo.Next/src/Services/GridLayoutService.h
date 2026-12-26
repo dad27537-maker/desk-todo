@@ -52,8 +52,8 @@ int HitTestItem(const POINT& pt, const std::vector<DesktopItem>& items);
 int GetNearestItemIndex(const RECT& contentRect, POINT pt, size_t itemCount);
 
 // 仅根据可见项计算插入位置（跳过 filtered）
-int GetNearestVisibleItemIndex(const RECT& contentRect, POINT pt,
-                               const std::vector<DesktopItem>& items, FenceViewMode mode);
+int GetItemInsertionIndex(POINT pt, const std::vector<DesktopItem>& items,
+                          FenceViewMode mode, RECT* marker = nullptr);
 
 POINT SnapPointToDesktopGrid(POINT pt);
 

@@ -1,0 +1,176 @@
+<UserControl
+    x:Class="DeskBox.Views.FileBrowserPane"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:services="using:DeskBox.Services">
+    <UserControl.Resources>
+        <DataTemplate x:Key="DriveHit" x:DataType="services:DriveHit">
+            <StackPanel ToolTipService.ToolTip="{x:Bind Path}">
+                <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Text="{x:Bind Path}" FontSize="12" Opacity="0.72" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+        </DataTemplate>
+        <ItemsPanelTemplate x:Key="TilePanel">
+            <ItemsWrapGrid Orientation="Horizontal" ItemWidth="118" ItemHeight="112"/>
+        </ItemsPanelTemplate>
+        <ItemsPanelTemplate x:Key="ListPanel">
+            <ItemsWrapGrid Orientation="Vertical" ItemWidth="203" ItemHeight="38"/>
+        </ItemsPanelTemplate>
+        <ItemsPanelTemplate x:Key="PhotoPanel">
+            <ItemsWrapGrid Orientation="Horizontal" ItemWidth="164" ItemHeight="154"/>
+        </ItemsPanelTemplate>
+        <DataTemplate x:Key="ShortRow" x:DataType="services:BrowserEntry">
+            <Grid ColumnDefinitions="24,*" ToolTipService.ToolTip="{x:Bind Name}">
+                <FontIcon Glyph="{x:Bind Glyph}" FontSize="16"/>
+                <TextBlock Grid.Column="1" Text="{x:Bind Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            </Grid>
+        </DataTemplate>
+        <DataTemplate x:Key="PhotoRow" x:DataType="services:BrowserEntry">
+            <Grid RowDefinitions="112,Auto" Width="140" ToolTipService.ToolTip="{x:Bind Name}">
+                <FontIcon Glyph="{x:Bind Glyph}" FontSize="32"/>
+                <Image Stretch="Uniform" Height="112" Width="140" Loaded="TileLoaded" DataContextChanged="TileChanged" Unloaded="TileUnloaded"/>
+                <TextBlock Grid.Row="1" Text="{x:Bind Name}" TextAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,5,0,0"/>
+            </Grid>
+        </DataTemplate>
+        <DataTemplate x:Key="GitRow" x:DataType="services:BrowserEntry">
+            <Grid ColumnDefinitions="24,*,65,125,85">
+                <FontIcon Glyph="{x:Bind Glyph}" FontSize="16"/>
+                <TextBlock Grid.Column="1" Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Name}"/>
+                <TextBlock Grid.Column="2" Text="{x:Bind GitLabel}" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="3" Text="{x:Bind DateLabel}" FontSize="12" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="4" Text="{x:Bind SizeLabel}" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+            </Grid>
+        </DataTemplate>
+        <ItemsPanelTemplate x:Key="DetailPanel">
+            <ItemsStackPanel Orientation="Vertical"/>
+        </ItemsPanelTemplate>
+        <DataTemplate x:Key="Tile" x:DataType="services:BrowserEntry">
+            <Grid RowDefinitions="68,Auto" Width="96" ToolTipService.ToolTip="{x:Bind Name}">
+                <FontIcon Glyph="{x:Bind Glyph}" FontSize="37" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                <Image Stretch="Uniform" Height="68" Width="96" Loaded="TileLoaded" DataContextChanged="TileChanged" Unloaded="TileUnloaded"/>
+                <TextBlock Grid.Row="1" Text="{x:Bind Name}" TextAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,5,0,0"/>
+            </Grid>
+        </DataTemplate>
+        <Style x:Key="Nav" TargetType="Button">
+            <Setter Property="Padding" Value="7,6"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+        </Style>
+    </UserControl.Resources>
+    <Grid RowDefinitions="Auto,Auto,Auto,*,Auto,Auto" Padding="10" RowSpacing="6"
+          Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="8"
+          BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+        <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto" ColumnSpacing="2">
+            <Button x:Name="Back" Style="{StaticResource Nav}" ToolTipService.ToolTip="后退 (Alt+←)" AutomationProperties.Name="后退">
+                <FontIcon Glyph="&#xE72B;" FontSize="15"/>
+            </Button>
+            <Button x:Name="Forward" Grid.Column="1" Style="{StaticResource Nav}" ToolTipService.ToolTip="前进 (Alt+→)" AutomationProperties.Name="前进">
+                <FontIcon Glyph="&#xE72A;" FontSize="15"/>
+            </Button>
+            <Button x:Name="Up" Grid.Column="2" Style="{StaticResource Nav}" ToolTipService.ToolTip="上一级 (Backspace)" AutomationProperties.Name="上一级">
+                <FontIcon Glyph="&#xE74A;" FontSize="15"/>
+            </Button>
+            <Button x:Name="Places" Grid.Column="3" Style="{StaticResource Nav}" ToolTipService.ToolTip="桌面、收纳目录、格子和驱动器" AutomationProperties.Name="常用位置">
+                <FontIcon Glyph="&#xE8B7;" FontSize="16"/>
+            </Button>
+            <TextBox x:Name="Address" Grid.Column="4" PlaceholderText="输入文件夹或压缩包路径" AutomationProperties.Name="地址" MinWidth="0"/>
+            <Button x:Name="Refresh" Grid.Column="5" Style="{StaticResource Nav}" ToolTipService.ToolTip="刷新 (F5)" AutomationProperties.Name="刷新">
+                <FontIcon Glyph="&#xE72C;" FontSize="15"/>
+            </Button>
+        </Grid>
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="5">
+            <TextBox x:Name="Query" PlaceholderText="筛选当前目录" AutomationProperties.Name="按名称筛选" MinWidth="0"/>
+            <Button Grid.Column="1" x:Name="DriveSearch" ToolTipService.ToolTip="全盘索引搜索 (F3)" Padding="8,5">
+                <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xE721;" FontSize="14"/><TextBlock Text="全盘"/></StackPanel>
+            </Button>
+            <Button Grid.Column="2" x:Name="Copy" ToolTipService.ToolTip="复制到另一栏" Padding="9,5">
+                <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xE8C8;" FontSize="14"/><TextBlock Text="复制"/></StackPanel>
+            </Button>
+            <Button Grid.Column="3" x:Name="Move" ToolTipService.ToolTip="移动到另一栏" Padding="9,5">
+                <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xE8DE;" FontSize="14"/><TextBlock Text="移动"/></StackPanel>
+            </Button>
+            <Button Grid.Column="4" x:Name="Peek" ToolTipService.ToolTip="预览 (空格)" AutomationProperties.Name="预览" Style="{StaticResource Nav}">
+                <FontIcon Glyph="&#xE890;" FontSize="16"/>
+            </Button>
+            <Button Grid.Column="5" ToolTipService.ToolTip="更多操作" AutomationProperties.Name="更多操作" Style="{StaticResource Nav}">
+                <FontIcon Glyph="&#xE712;" FontSize="16"/>
+                <Button.Flyout>
+                    <MenuFlyout x:Name="MoreMenu">
+                        <MenuFlyoutItem x:Name="OpenTab" Text="在新标签页打开" Icon="NewWindow"/>
+                        <MenuFlyoutSubItem x:Name="DesktopTools" Text="桌面与插件"/>
+                        <MenuFlyoutSubItem x:Name="ViewMode" Text="视图与预览"/>
+                        <MenuFlyoutSubItem x:Name="NetworkTools" Text="网络与传输"/>
+                        <MenuFlyoutSubItem x:Name="Tools" Text="文件工具" Icon="Edit"/>
+                        <MenuFlyoutSubItem x:Name="Library" Text="收藏、标签与暂存" Icon="Favorite"/>
+                        <MenuFlyoutItem x:Name="Compare" Text="比较两栏…" KeyboardAcceleratorTextOverride="Shift+F2"/>
+                        <MenuFlyoutItem x:Name="Analyze" Text="空间占用与重复文件…"/>
+                        <MenuFlyoutItem x:Name="ConvertFile" Text="转换格式…"/>
+                        <MenuFlyoutSeparator/>
+                        <MenuFlyoutItem x:Name="Extract" Text="解压到另一栏…"/>
+                        <MenuFlyoutSubItem x:Name="Compress" Text="创建压缩包">
+                            <MenuFlyoutItem x:Name="MakeZip" Text="ZIP…"/>
+                            <MenuFlyoutItem x:Name="Make7z" Text="7z…"/>
+                            <MenuFlyoutItem x:Name="MakeTar" Text="TAR…"/>
+                            <MenuFlyoutItem x:Name="MakeTgz" Text="TAR.GZ…"/>
+                            <MenuFlyoutItem x:Name="MakeZst" Text="TAR.ZST…"/>
+                        </MenuFlyoutSubItem>
+                        <MenuFlyoutItem x:Name="Append" Text="从另一栏添加到压缩包…"/>
+                        <MenuFlyoutSeparator/>
+                        <MenuFlyoutItem x:Name="NewFolder" Text="新建文件夹" Icon="NewFolder"/>
+                        <MenuFlyoutItem x:Name="Rename" Text="重命名" Icon="Rename" KeyboardAcceleratorTextOverride="F2"/>
+                        <MenuFlyoutItem x:Name="Delete" Text="删除…" Icon="Delete" KeyboardAcceleratorTextOverride="Del"/>
+                        <MenuFlyoutSeparator/>
+                        <MenuFlyoutItem x:Name="Map" Text="将当前目录映射为桌面格子" Icon="Add"/>
+                        <MenuFlyoutItem x:Name="Explorer" Text="在系统资源管理器中打开" Icon="OpenFile"/>
+                    </MenuFlyout>
+                </Button.Flyout>
+            </Button>
+        </Grid>
+        <Grid Grid.Row="2" ColumnDefinitions="*,125,85" Margin="8,0,8,0">
+            <Button x:Name="ByGit" Visibility="Collapsed" Content="Git" HorizontalAlignment="Right" Width="65" Style="{StaticResource Nav}"/>
+            <Button x:Name="ByName" Content="名称 ↑" Style="{StaticResource Nav}"/>
+            <Button x:Name="ByDate" Grid.Column="1" Content="修改时间" Style="{StaticResource Nav}"/>
+            <Button x:Name="BySize" Grid.Column="2" Content="大小" HorizontalAlignment="Right" Style="{StaticResource Nav}"/>
+            <ProgressBar x:Name="ReadProgress" Grid.ColumnSpan="3" VerticalAlignment="Bottom" Height="2" Visibility="Collapsed"/>
+        </Grid>
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto">
+        <ListView x:Name="Rows" SelectionMode="Extended" AutomationProperties.Name="文件列表">
+            <ListView.ItemContainerStyle>
+                <Style TargetType="ListViewItem">
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                    <Setter Property="Padding" Value="10,0"/>
+                    <Setter Property="MinHeight" Value="36"/>
+                </Style>
+            </ListView.ItemContainerStyle>
+            <ListView.ItemTemplate>
+                <DataTemplate x:DataType="services:BrowserEntry">
+                    <Grid ColumnDefinitions="24,*,125,85" AutomationProperties.Name="{x:Bind Name}">
+                        <FontIcon Glyph="{x:Bind Glyph}" FontSize="16" HorizontalAlignment="Left"
+                                  Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                        <TextBlock Grid.Column="1" Text="{x:Bind Name}" TextTrimming="CharacterEllipsis"
+                                   Margin="0,0,8,0" VerticalAlignment="Center" ToolTipService.ToolTip="{x:Bind Name}"/>
+                        <TextBlock Grid.Column="2" Text="{x:Bind DateLabel}" FontSize="12" VerticalAlignment="Center"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <TextBlock Grid.Column="3" Text="{x:Bind SizeLabel}" HorizontalAlignment="Right" FontSize="12"
+                                   VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </Grid>
+                </DataTemplate>
+            </ListView.ItemTemplate>
+        </ListView>
+        <ListView x:Name="ChildRows" x:Load="False" ItemClick="ChildRowClicked" Grid.Column="1" Visibility="Collapsed" Width="192" ItemTemplate="{StaticResource ShortRow}" IsItemClickEnabled="True" SelectionMode="None" AutomationProperties.Name="下级目录"/>
+        </Grid>
+        <TextBlock Grid.Row="3" x:Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsHitTestVisible="False" TextWrapping="Wrap"/>
+        <Grid x:Name="PreviewStrip" x:Load="False" Grid.Row="4" ColumnDefinitions="Auto,*" ColumnSpacing="10"
+              Visibility="Collapsed" Height="130" Padding="6" Background="{ThemeResource LayerFillColorDefaultBrush}" CornerRadius="6">
+            <Image x:Name="PreviewImage" Stretch="Uniform" MaxWidth="160"/>
+            <ScrollViewer Grid.Column="1"><TextBlock x:Name="PreviewText" TextWrapping="Wrap" IsTextSelectionEnabled="True"/></ScrollViewer>
+        </Grid>
+        <Grid Grid.Row="5" ColumnDefinitions="*,2*" Margin="8,3" ColumnSpacing="10">
+            <TextBlock x:Name="FolderLabel" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+            <TextBlock Grid.Column="1" x:Name="Status" FontSize="12" TextWrapping="Wrap" MaxLines="3"
+                       HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       AutomationProperties.LiveSetting="Polite"/>
+        </Grid>
+    </Grid>
+</UserControl>

@@ -1,6 +1,9 @@
 #include "PomodoroWidgetWindow.h"
 
 #include "Services/DesktopPathService.h"
+#include "Services/AtomicFile.h"
+#include "Models/WidgetPlacement.h"
+#include <cstddef>
 
 #include <algorithm>
 #include <cmath>
@@ -15,14 +18,24 @@ constexpr wchar_t WindowClass[] = L"DeskTodoPomodoroWidget";
 constexpr int WindowWidth = 420;
 constexpr int WindowHeight = 260;
 constexpr int MinimumWindowWidth = 320;
-constexpr int MinimumWindowHeight = 204;
+// Keep the progress track and the action row separated even when the widget
+// is resized to its smallest supported height.
+constexpr int MinimumWindowHeight = 240;
 constexpr UINT_PTR TimerId = 1;
+
+constexpr COLORREF GroupedBackground = RGB(242, 242, 247);
+constexpr COLORREF Surface = RGB(255, 255, 255);
+constexpr COLORREF Text = RGB(28, 28, 30);
+constexpr COLORREF SecondaryText = RGB(142, 142, 147);
+constexpr COLORREF SystemBlue = RGB(0, 122, 255);
+constexpr COLORREF SystemBluePressed = RGB(0, 105, 225);
+constexpr COLORREF Divider = RGB(229, 229, 234);
 
 void ApplyCardShape(HWND window) {
     RECT client{};
     if (!window || !GetClientRect(window, &client)) return;
     HRGN region = CreateRoundRectRgn(0, 0, client.right,
-                                     client.bottom, 28, 28);
+                                     client.bottom, 24, 24);
     if (region) SetWindowRgn(window, region, TRUE);
 }
 
@@ -73,6 +86,7 @@ void PomodoroWidgetWindow::ShowOrCreate() {
 
 void PomodoroWidgetWindow::Destroy() {
     if (!window_) return;
+    AdvanceTimer();
     SaveState(IsWindowVisible(window_) == TRUE);
     KillTimer(window_, TimerId);
     DestroyWindow(window_);
@@ -94,38 +108,19 @@ bool PomodoroWidgetWindow::EnsureWindow() {
     }
     if (!registered) return false;
 
-    RECT position = savedRect_;
-    if (position.right <= position.left || position.bottom <= position.top) {
-        MONITORINFO monitor{ sizeof(monitor) };
-        GetMonitorInfoW(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &monitor);
-        position.left = monitor.rcWork.right - WindowWidth - 28;
-        position.top = monitor.rcWork.bottom - WindowHeight - 28;
-        position.right = position.left + WindowWidth;
-        position.bottom = position.top + WindowHeight;
-    }
-
-    const int savedWidth = position.right - position.left;
-    const int savedHeight = position.bottom - position.top;
-    const int windowWidth = savedWidth >= MinimumWindowWidth
-        ? savedWidth : WindowWidth;
-    const int windowHeight = savedHeight >= MinimumWindowHeight
-        ? savedHeight : WindowHeight;
-
-    HMONITOR monitorHandle = MonitorFromRect(&position, MONITOR_DEFAULTTONULL);
-    if (!monitorHandle) {
-        MONITORINFO monitor{ sizeof(monitor) };
-        GetMonitorInfoW(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &monitor);
-        position.left = monitor.rcWork.right - windowWidth - 28;
-        position.top = monitor.rcWork.bottom - windowHeight - 28;
-    }
+    const RECT position = WidgetPlacement::Restore(savedRect_, {WindowWidth, WindowHeight},
+        {MinimumWindowWidth, MinimumWindowHeight}, 28);
+    const int windowWidth = position.right - position.left;
+    const int windowHeight = position.bottom - position.top;
 
     window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         WindowClass, L"番茄时钟", WS_POPUP | WS_THICKFRAME,
         position.left, position.top, windowWidth, windowHeight,
         nullptr, nullptr, instance_, this);
     if (!window_) return false;
-    SetLayeredWindowAttributes(window_, 0, 226, LWA_ALPHA);
+    SetLayeredWindowAttributes(window_, 0, 244, LWA_ALPHA);
     ApplyCardShape(window_);
+    lastTickMs_ = GetTickCount64();
     if (timer_.running) SetTimer(window_, TimerId, 1000, nullptr);
     return true;
 }
@@ -136,6 +131,10 @@ void PomodoroWidgetWindow::LoadState() {
     PersistedState persisted{};
     if (!stream.read(reinterpret_cast<char*>(&persisted), sizeof(persisted)) ||
         persisted.magic != 0x504F4D4F || persisted.version != 1) return;
+    const auto* timerBytes = reinterpret_cast<const unsigned char*>(&persisted.timer);
+    if (timerBytes[offsetof(PomodoroTimerState, running)] > 1 ||
+        timerBytes[offsetof(PomodoroTimerState, focusPhase)] > 1 ||
+        persisted.timer.completedFocusSessions < 0) return;
     savedRect_ = persisted.rect;
     timer_ = persisted.timer;
     shouldRestore_ = persisted.visible == TRUE;
@@ -153,17 +152,27 @@ void PomodoroWidgetWindow::SaveState(bool visible) {
     if (window_ && IsWindow(window_)) GetWindowRect(window_, &persisted.rect);
     else persisted.rect = savedRect_;
     savedRect_ = persisted.rect;
-    std::ofstream stream(std::filesystem::path(GetAppDataPath()) / L"pomodoro-widget.dat",
-                         std::ios::binary | std::ios::trunc);
-    stream.write(reinterpret_cast<const char*>(&persisted), sizeof(persisted));
+    AtomicFile::Write((std::filesystem::path(GetAppDataPath()) / L"pomodoro-widget.dat").wstring(),
+        {reinterpret_cast<const char*>(&persisted), sizeof(persisted)});
 }
 
 void PomodoroWidgetWindow::ToggleTimer() {
+    AdvanceTimer();
     timer_.running = !timer_.running;
+    lastTickMs_ = GetTickCount64();
     if (timer_.running) SetTimer(window_, TimerId, 1000, nullptr);
     else KillTimer(window_, TimerId);
     SaveState(true);
     InvalidateRect(window_, nullptr, FALSE);
+}
+
+bool PomodoroWidgetWindow::AdvanceTimer() {
+    if (!timer_.running || !window_) return false;
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG elapsed = now - lastTickMs_ + remainderMs_;
+    lastTickMs_ = now;
+    remainderMs_ = elapsed % 1000;
+    return PomodoroTimer::Advance(timer_, elapsed / 1000);
 }
 
 RECT PomodoroWidgetWindow::StartButtonRect() const {
@@ -206,7 +215,7 @@ int PomodoroWidgetWindow::Scale(int value) const {
 void PomodoroWidgetWindow::Paint(HDC dc) {
     RECT client{};
     GetClientRect(window_, &client);
-    FillRounded(dc, client, 28, RGB(238, 234, 236));
+    FillRounded(dc, client, 24, GroupedBackground);
 
     HFONT titleFont = CreateFontW(-Scale(17), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -220,42 +229,52 @@ void PomodoroWidgetWindow::Paint(HDC dc) {
 
     DrawLabel(dc, L"专注计时", { Scale(20), Scale(13),
         client.right - Scale(80), Scale(38) }, titleFont,
-        RGB(45, 42, 47), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        Text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     DrawLabel(dc, L"×", CloseButtonRect(), titleFont,
-              RGB(112, 107, 114), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+              SecondaryText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     wchar_t timeText[16]{};
     swprintf_s(timeText, L"%02d:%02d", timer_.remainingSeconds / 60,
                timer_.remainingSeconds % 60);
     DrawLabel(dc, timeText, { Scale(34), Scale(50),
         client.right - Scale(34), Scale(112) }, timerFont,
-              RGB(28, 27, 30), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+              Text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     const std::wstring phase = timer_.focusPhase ? L"专注" : L"短休息";
     const std::wstring subtitle = phase + L" · 已完成 " +
         std::to_wstring(timer_.completedFocusSessions) + L" 轮";
     DrawLabel(dc, subtitle, { Scale(20), Scale(116),
         client.right - Scale(20), Scale(138) }, bodyFont,
-        RGB(112, 107, 114), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+         SecondaryText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     RECT progressTrack{ Scale(36), Scale(158),
                         client.right - Scale(36), Scale(164) };
-    FillRounded(dc, progressTrack, Scale(6), RGB(216, 211, 216));
+    FillRounded(dc, progressTrack, Scale(6), Divider);
     const int duration = PomodoroTimer::PhaseDuration(timer_);
     const double completed = 1.0 - static_cast<double>(timer_.remainingSeconds) / duration;
     RECT progress = progressTrack;
     progress.right = progress.left + static_cast<int>((progressTrack.right - progressTrack.left) *
         std::clamp(completed, 0.0, 1.0));
     if (progress.right > progress.left) {
-        FillRounded(dc, progress, Scale(6), RGB(151, 140, 153));
+        FillRounded(dc, progress, Scale(6), SystemBlue);
     }
 
-    FillRounded(dc, StartButtonRect(), Scale(12), RGB(91, 84, 94));
-    FillRounded(dc, ResetButtonRect(), Scale(12), RGB(220, 215, 220));
+    FillRounded(dc, StartButtonRect(), Scale(12),
+                timer_.running ? SystemBluePressed : SystemBlue);
+    FillRounded(dc, ResetButtonRect(), Scale(12), Surface);
+    HPEN border = CreatePen(PS_SOLID, 1, Divider);
+    HGDIOBJ oldPen = SelectObject(dc, border);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    const RECT reset = ResetButtonRect();
+    RoundRect(dc, reset.left, reset.top, reset.right, reset.bottom,
+              Scale(12), Scale(12));
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(border);
     DrawLabel(dc, timer_.running ? L"暂停" : L"开始", StartButtonRect(), bodyFont,
               RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DrawLabel(dc, L"重置", ResetButtonRect(), bodyFont,
-              RGB(65, 61, 68), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+              Text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     DeleteObject(titleFont);
     DeleteObject(timerFont);
@@ -285,11 +304,8 @@ LRESULT PomodoroWidgetWindow::WindowProc(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_NCCALCSIZE:
-        if (wp) {
-            auto* size = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
-            size->rgrc[0] = size->rgrc[1];
-            return 0;
-        }
+        // Keep the proposed new rectangle; rgrc[1] is the old window bounds.
+        if (wp) return 0;
         break;
     case WM_NCHITTEST: {
         POINT point{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -338,6 +354,7 @@ LRESULT PomodoroWidgetWindow::WindowProc(UINT message, WPARAM wp, LPARAM lp) {
         const RECT startButton = StartButtonRect();
         const RECT resetButton = ResetButtonRect();
         if (PtInRect(&closeButton, clientPoint)) {
+            AdvanceTimer();
             ShowWindow(window_, SW_HIDE);
             timer_.running = false;
             KillTimer(window_, TimerId);
@@ -351,6 +368,7 @@ LRESULT PomodoroWidgetWindow::WindowProc(UINT message, WPARAM wp, LPARAM lp) {
         }
         if (PtInRect(&resetButton, clientPoint)) {
             PomodoroTimer::Reset(timer_);
+            remainderMs_ = 0;
             KillTimer(window_, TimerId);
             SaveState(true);
             InvalidateRect(window_, nullptr, FALSE);
@@ -391,13 +409,14 @@ LRESULT PomodoroWidgetWindow::WindowProc(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == TimerId) {
-            const bool phaseChanged = PomodoroTimer::Tick(timer_);
+            const bool phaseChanged = AdvanceTimer();
             if (phaseChanged) MessageBeep(MB_ICONINFORMATION);
             if (timer_.remainingSeconds % 10 == 0 || phaseChanged) SaveState(true);
             InvalidateRect(window_, nullptr, FALSE);
         }
         return 0;
     case WM_CLOSE:
+        AdvanceTimer();
         ShowWindow(window_, SW_HIDE);
         timer_.running = false;
         KillTimer(window_, TimerId);

@@ -2,7 +2,10 @@
 
 #include <Windows.h>
 #include <string>
+#include <utility>
 #include <vector>
+
+struct IDropTarget;
 
 enum class ItemContextMenuResult {
     Cancelled,
@@ -13,9 +16,9 @@ enum class ItemContextMenuResult {
 
 class DesktopShellService {
 public:
-    static bool PositionPathOnDesktop(const std::wstring& path, POINT physicalScreenPoint);
-    // Restores a previously captured desktop position without grid snapping or
-    // nearest-empty-cell substitution. Supports negative multi-monitor coords.
+    static bool PositionPathOnDesktop(const std::wstring& path, POINT physicalScreenPoint,
+                                      bool snapToGrid = true);
+    // Preserve the exact origin when free, otherwise use a free cell on the same screen.
     static bool RestorePathToDesktopPosition(const std::wstring& path,
                                              POINT physicalScreenPoint);
     // Performs one non-blocking positioning attempt. Topology recovery uses
@@ -23,7 +26,18 @@ public:
     // overlay's pointer-message loop.
     static bool TryRestorePathToDesktopPosition(
         const std::wstring& path, POINT physicalScreenPoint);
+    // Submit a complete layout in one Shell transaction so occupied cells in
+    // the previous layout cannot push an earlier restored icon to another row.
+    static bool TryRestoreDesktopPositions(
+        const std::vector<std::pair<std::wstring, POINT>>& positions);
     static bool GetPathPositionOnDesktop(const std::wstring& path, POINT& physicalScreenPoint);
+    static bool ReadDesktopPositions(std::vector<std::pair<std::wstring, POINT>>& positions);
+    static std::vector<std::wstring> GetSelectedDesktopPaths();
+    static bool ReadDesktopGrid(POINT& spacing, std::vector<POINT>& occupied, bool forHitTest = false);
+    static bool GetDesktopDropTarget(IDropTarget** target);
+    static POINT SnapToCell(POINT point, POINT origin, POINT spacing);
+    static bool FindFreeCell(RECT work, POINT desired, POINT spacing, int iconSize,
+                             const std::vector<POINT>& occupied, POINT& result);
     // Removes/restores only the desktop IShellView representation. The real
     // path and its attributes are never changed.
     static bool SetPathSuppressedOnDesktop(const std::wstring& path, bool suppressed);

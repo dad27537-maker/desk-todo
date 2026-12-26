@@ -1,10 +1,13 @@
 #include "SettingsWindow.h"
+#include "DeskBoxChrome.h"
 
 #include "Managers/FenceManager.h"
 #include "Services/LayoutBackupDialog.h"
 #include "Window/AppWindowMessages.h"
 #include "Window/BlackHoleSettingsWindow.h"
 #include "Window/SettingsWindowLayout.h"
+#include "Window/ScreenshotTool.h"
+#include "Utils/LaunchArguments.h"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -26,24 +29,16 @@ constexpr int ClockFenceId = 4112;
 constexpr int ScreenshotId = 4109;
 constexpr int BlackHoleId = 4110;
 constexpr int LanTransferId = 4111;
+constexpr int ScreenshotHotkeyId = 4113;
+constexpr int ScreenshotHotkeyResetId = 4114;
+constexpr int PreviewOrganizeId = 4115;
+constexpr int UndoOrganizeId = 4116;
+constexpr int StorageId = 4117;
 constexpr int NavBaseId = 4200;
 constexpr int PageCount = 7;
 
-// DeskTodo "Mint & Peach" theme: warm, playful and calm enough for daily use.
-constexpr COLORREF WindowColor = RGB(247, 252, 250);
-constexpr COLORREF SidebarColor = RGB(235, 249, 245);
-constexpr COLORREF SidebarAccentColor = RGB(244, 166, 151);
-constexpr COLORREF ContentColor = RGB(250, 253, 252);
-constexpr COLORREF CardColor = RGB(255, 255, 255);
-constexpr COLORREF SelectedColor = RGB(211, 241, 232);
-constexpr COLORREF ButtonColor = RGB(225, 246, 239);
-constexpr COLORREF AccentColor = RGB(13, 148, 136);
-constexpr COLORREF AccentSoftColor = RGB(20, 184, 166);
-constexpr COLORREF TextColor = RGB(19, 78, 74);
-constexpr COLORREF MutedTextColor = RGB(75, 112, 108);
-constexpr COLORREF DividerColor = RGB(211, 232, 226);
-constexpr COLORREF OutlineColor = RGB(199, 226, 218);
-constexpr COLORREF HoverColor = RGB(216, 243, 235);
+using namespace DeskBoxChrome;
+constexpr COLORREF SidebarColor = RGB(249, 250, 252);
 
 HWND activeSettingsWindow = nullptr;
 
@@ -51,11 +46,12 @@ struct Context {
     FenceManager* manager = nullptr;
     HWND owner = nullptr;
     HWND searchEdit = nullptr;
+    HWND screenshotHotkeyEdit = nullptr;
     HWND navButtons[PageCount]{};
     std::vector<HWND> pageControls[PageCount];
     int activePage = 0;
-    HBRUSH contentBrush = nullptr;
-    HBRUSH editBrush = nullptr;
+    HFONT iconFont = nullptr;
+    float fontScale = 0;
     HFONT bodyFont = nullptr;
     HFONT headingFont = nullptr;
     struct ControlPlacement { HWND window = nullptr; RECT base{}; int page = -1; };
@@ -64,15 +60,8 @@ struct Context {
     HMONITOR monitor = nullptr;
     int scrollOffset = 0;
     int scrollMax = 0;
+    bool updatingScreenshotHotkey = false;
 };
-
-RECT InflateRectCopy(RECT rect, int dx, int dy) {
-    rect.left += dx;
-    rect.top += dy;
-    rect.right -= dx;
-    rect.bottom -= dy;
-    return rect;
-}
 
 void SetControlFonts(Context* context);
 
@@ -86,26 +75,29 @@ void RegisterPlacement(Context* context, HWND control, int x, int y,
 
 void RecreateFonts(Context* context) {
     if (!context) return;
+    if (context->fontScale == context->layoutScale && context->bodyFont && context->headingFont && context->iconFont) return;
+    context->fontScale = context->layoutScale;
+    if (context->iconFont) DeleteObject(context->iconFont);
+    context->iconFont = CreateFontW(-SettingsWindowLayout::Scale(16, context->layoutScale),
+        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
     if (context->bodyFont) DeleteObject(context->bodyFont);
     if (context->headingFont) DeleteObject(context->headingFont);
-    context->bodyFont = CreateFontW(-SettingsWindowLayout::Scale(17, context->layoutScale),
+    context->bodyFont = CreateFontW(-SettingsWindowLayout::Scale(15, context->layoutScale),
         0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH, L"Microsoft YaHei UI");
-    context->headingFont = CreateFontW(-SettingsWindowLayout::Scale(20, context->layoutScale),
+        DEFAULT_PITCH, L"Segoe UI Variable Text");
+    context->headingFont = CreateFontW(-SettingsWindowLayout::Scale(22, context->layoutScale),
         0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH, L"Microsoft YaHei UI");
+        DEFAULT_PITCH, L"Segoe UI Variable Display");
 }
 
 void LayoutControls(Context* context) {
     if (!context) return;
     for (const auto& placement : context->controlPlacements) {
         const RECT& base = placement.base;
-        const bool activePageControl = std::find(
-            std::begin(context->pageControls[context->activePage]),
-            std::end(context->pageControls[context->activePage]),
-            placement.window) != std::end(context->pageControls[context->activePage]);
+        const bool activePageControl = placement.page == context->activePage;
         const int scaledY = SettingsWindowLayout::Scale(base.top, context->layoutScale);
         const int yOffset = activePageControl ? context->scrollOffset : 0;
         SetWindowPos(placement.window, nullptr,
@@ -115,8 +107,10 @@ void LayoutControls(Context* context) {
             SettingsWindowLayout::Scale(base.bottom - base.top, context->layoutScale),
             SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    RecreateFonts(context);
-    SetControlFonts(context);
+    if (context->fontScale != context->layoutScale) {
+        RecreateFonts(context);
+        SetControlFonts(context);
+    }
 }
 
 void UpdateScrollRange(HWND window, Context* context) {
@@ -139,7 +133,7 @@ void UpdateScrollRange(HWND window, Context* context) {
     SCROLLINFO si{ sizeof(si) };
     si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
     si.nMin = 0;
-    si.nMax = context->scrollMax;
+    si.nMax = (std::max)(0, maxBottom - contentTop - 1);
     si.nPage = (visibleBottom > contentTop) ? static_cast<UINT>(visibleBottom - contentTop) : 0;
     si.nPos = context->scrollOffset;
     SetScrollInfo(window, SB_VERT, &si, TRUE);
@@ -147,9 +141,11 @@ void UpdateScrollRange(HWND window, Context* context) {
 }
 
 std::wstring ExecutablePath() {
-    wchar_t path[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-    return length > 0 && length < std::size(path) ? std::wstring(path, length) : L"";
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length >= path.size()) return {};
+    path.resize(length);
+    return path;
 }
 
 bool StartupEnabled() {
@@ -157,11 +153,11 @@ bool StartupEnabled() {
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE,
         &key) != ERROR_SUCCESS) return false;
-    wchar_t value[32768]{};
+    std::vector<wchar_t> value(32768);
     DWORD type = 0;
-    DWORD bytes = sizeof(value);
+    DWORD bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
     const LONG result = RegQueryValueExW(key, L"DeskTodo", nullptr, &type,
-        reinterpret_cast<BYTE*>(value), &bytes);
+        reinterpret_cast<BYTE*>(value.data()), &bytes);
     RegCloseKey(key);
     return result == ERROR_SUCCESS && type == REG_SZ && value[0] != L'\0';
 }
@@ -185,6 +181,44 @@ bool SetStartup(bool enabled) {
     return result == ERROR_SUCCESS;
 }
 
+ScreenshotHotkeyConfig ReadScreenshotHotkeyControl(HWND control) {
+    ScreenshotHotkeyConfig config;
+    if (!control) return config;
+    const WORD packed = static_cast<WORD>(SendMessageW(control, HKM_GETHOTKEY, 0, 0));
+    config.virtualKey = LOBYTE(packed);
+    config.flags = HIBYTE(packed);
+    return config;
+}
+
+void SetScreenshotHotkeyControl(HWND control, const ScreenshotHotkeyConfig& config) {
+    if (!control) return;
+    const WORD packed = MAKEWORD(config.virtualKey, config.flags);
+    SendMessageW(control, HKM_SETHOTKEY, packed, 0);
+}
+
+bool ApplyScreenshotHotkey(Context* context, HWND control,
+                           const ScreenshotHotkeyConfig& requested) {
+    const ScreenshotHotkeyConfig previous = LoadScreenshotHotkeyConfig();
+    if (!context || !context->owner || !SaveScreenshotHotkeyConfig(requested)) {
+        MessageBoxW(control, L"无法保存截图快捷键设置。", L"DeskTodo",
+                    MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    if (SendMessageW(context->owner, WM_DESKTODO_RELOAD_SCREENSHOT_HOTKEY, 0, 0) != 0) {
+        return true;
+    }
+
+    SaveScreenshotHotkeyConfig(previous);
+    SendMessageW(context->owner, WM_DESKTODO_RELOAD_SCREENSHOT_HOTKEY, 0, 0);
+    context->updatingScreenshotHotkey = true;
+    SetScreenshotHotkeyControl(control, previous);
+    context->updatingScreenshotHotkey = false;
+    MessageBoxW(control, L"该快捷键已被其他程序占用，请换一个组合键。", L"DeskTodo",
+                MB_OK | MB_ICONWARNING);
+    return false;
+}
+
 std::wstring FindEverything() {
     const wchar_t* candidates[] = {
         L"E:\\Everything\\Everything.exe",
@@ -196,22 +230,22 @@ std::wstring FindEverything() {
         if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES) return candidate;
     }
 
-    wchar_t path[32768]{};
-    if (SearchPathW(nullptr, L"Everything.exe", nullptr,
-                    static_cast<DWORD>(std::size(path)), path, nullptr) > 0) return path;
+    std::vector<wchar_t> path(32768);
+    const DWORD length = SearchPathW(nullptr, L"Everything.exe", nullptr,
+        static_cast<DWORD>(path.size()), path.data(), nullptr);
+    if (length > 0 && length < path.size()) return std::wstring(path.data(), length);
 
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Everything.exe",
         0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS) {
-        wchar_t value[32768]{};
-        DWORD type = 0;
-        DWORD bytes = sizeof(value);
-        const LONG result = RegQueryValueExW(key, nullptr, nullptr, &type,
-            reinterpret_cast<BYTE*>(value), &bytes);
+        std::vector<wchar_t> value(32768);
+        DWORD bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+        const LONG result = RegGetValueW(key, nullptr, nullptr, RRF_RT_REG_SZ, nullptr,
+            value.data(), &bytes);
         RegCloseKey(key);
-        if (result == ERROR_SUCCESS && type == REG_SZ &&
-            GetFileAttributesW(value) != INVALID_FILE_ATTRIBUTES) return value;
+        if (result == ERROR_SUCCESS &&
+            GetFileAttributesW(value.data()) != INVALID_FILE_ATTRIBUTES) return value.data();
     }
     return L"";
 }
@@ -224,7 +258,7 @@ void SearchEverything(HWND owner, const std::wstring& query) {
     }
     const std::wstring executable = FindEverything();
     if (!executable.empty()) {
-        std::wstring command = L"Everything.exe -search \"" + query + L"\"";
+        std::wstring command = LaunchArguments::Quote(executable) + L" -search " + LaunchArguments::Quote(query);
         STARTUPINFOW startup{ sizeof(startup) };
         PROCESS_INFORMATION process{};
         bool launched = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr,
@@ -245,7 +279,7 @@ void SearchEverything(HWND owner, const std::wstring& query) {
         MessageBoxW(owner, detail.c_str(), L"桌面搜索", MB_OK | MB_ICONWARNING);
     }
 
-    const std::wstring uri = L"search-ms:query=" + query;
+    const std::wstring uri = L"search-ms:query=" + LaunchArguments::UriQuery(query);
     SHELLEXECUTEINFOW launch{ sizeof(launch) };
     launch.fMask = SEE_MASK_ASYNCOK | SEE_MASK_FLAG_NO_UI;
     launch.hwnd = owner;
@@ -312,8 +346,7 @@ void ShowPage(Context* context, int page) {
     HWND settings = GetParent(context->navButtons[0]);
     if (settings) UpdateScrollRange(settings, context);
     LayoutControls(context);
-    InvalidateRect(settings, nullptr, TRUE);
-    UpdateWindow(settings);
+    if (settings) { InvalidateRect(settings, nullptr, TRUE); UpdateWindow(settings); }
 }
 
 void SetControlFonts(Context* context) {
@@ -330,68 +363,49 @@ void SetControlFonts(Context* context) {
 }
 
 void DrawOwnerButton(const DRAWITEMSTRUCT* draw, const Context* context) {
+    if (!draw || !context) return;
     const int id = static_cast<int>(draw->CtlID);
     const bool isNav = id >= NavBaseId && id < NavBaseId + PageCount;
-    const bool selected = isNav && context && id - NavBaseId == context->activePage;
+    const bool selected = isNav && id - NavBaseId == context->activePage;
     const bool hovered = (draw->itemState & ODS_HOTLIGHT) != 0;
-    COLORREF background = selected ? SelectedColor : (isNav ? SidebarColor : ButtonColor);
-    if (hovered) background = selected ? SelectedColor : HoverColor;
-    if (draw->itemState & ODS_SELECTED) background = AccentSoftColor;
-
-    HBRUSH brush = CreateSolidBrush(background);
-    const int radius = isNav ? 16 : 18;
-    HGDIOBJ oldBrush = SelectObject(draw->hDC, brush);
-    HPEN noPen = CreatePen(PS_NULL, 0, background);
-    HGDIOBJ oldPen = SelectObject(draw->hDC, noPen);
-    RoundRect(draw->hDC, draw->rcItem.left, draw->rcItem.top,
-        draw->rcItem.right, draw->rcItem.bottom, radius, radius);
-    SelectObject(draw->hDC, oldPen);
-    SelectObject(draw->hDC, oldBrush);
-    DeleteObject(noPen);
-    DeleteObject(brush);
-
-    HBRUSH outline = CreateSolidBrush(selected ? AccentColor : OutlineColor);
-    RECT border = draw->rcItem;
-    HRGN borderRegion = CreateRoundRectRgn(border.left, border.top, border.right,
-        border.bottom, radius, radius);
-    FrameRgn(draw->hDC, borderRegion, outline, 1, 1);
-    DeleteObject(borderRegion);
-    DeleteObject(outline);
-
-    if (selected) {
-        RECT accent{ draw->rcItem.left, draw->rcItem.top, draw->rcItem.left + 4, draw->rcItem.bottom };
-        HBRUSH accentBrush = CreateSolidBrush(AccentColor);
-        FillRect(draw->hDC, &accent, accentBrush);
-        DeleteObject(accentBrush);
+    const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
+    const bool disabled = (draw->itemState & ODS_DISABLED) != 0;
+    const bool primary = id == PreviewOrganizeId || id == ScreenshotId ||
+        id == SearchButtonId || id == LanTransferId;
+    const auto px = [&](int n) { return SettingsWindowLayout::Scale(n, context->layoutScale); };
+    const HDC dc = draw->hDC;
+    const int state = SaveDC(dc);
+    SetDCBrushColor(dc, isNav ? SidebarColor : Surface);
+    FillRect(dc, &draw->rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    COLORREF fill = disabled ? Canvas : primary ? (pressed || hovered ? Pressed : Accent) :
+        selected || pressed ? Selected : hovered ? Hover : isNav ? SidebarColor : Surface;
+    Tile(dc, draw->rcItem, fill, isNav || primary ? fill : Edge, px(6));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, disabled ? Secondary : primary ? Surface : selected ? Accent : Ink);
+    RECT label = draw->rcItem;
+    if (isNav) {
+        constexpr wchar_t glyphs[] = {0xE713, 0xE8B7, 0xE721, 0xECA5, 0xE722, 0xE968, 0xE946};
+        static_assert(std::size(glyphs) == PageCount);
+        if (selected) {
+            RECT marker{0, px(10), px(3), label.bottom - px(10)};
+            Tile(dc, marker, Accent, Accent, px(2));
+        }
+        SelectObject(dc, context->iconFont);
+        RECT glyph = label;
+        glyph.left += px(14);
+        DrawTextW(dc, &glyphs[id - NavBaseId], 1, &glyph, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        label.left += px(42);
     }
-
     wchar_t text[128]{};
     GetWindowTextW(draw->hwndItem, text, static_cast<int>(std::size(text)));
-    SetBkMode(draw->hDC, TRANSPARENT);
-    SetTextColor(draw->hDC, selected || !isNav ? TextColor : MutedTextColor);
-    HFONT oldFont = static_cast<HFONT>(SelectObject(draw->hDC, context->bodyFont));
-    RECT textRect = draw->rcItem;
-    textRect.left += isNav ? 26 : 0;
-    DrawTextW(draw->hDC, text, -1, &textRect,
-        (isNav ? DT_LEFT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(draw->hDC, oldFont);
-}
-
-void DrawCard(HDC dc, const RECT& rect, int radius) {
-    HBRUSH fill = CreateSolidBrush(CardColor);
-    HPEN border = CreatePen(PS_SOLID, 1, OutlineColor);
-    HGDIOBJ oldBrush = SelectObject(dc, fill);
-    HGDIOBJ oldPen = SelectObject(dc, border);
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(fill);
-    DeleteObject(border);
-
-    RECT accent{ rect.left, rect.top + radius / 2, rect.left + 3, rect.bottom - radius / 2 };
-    HBRUSH accentBrush = CreateSolidBrush(AccentColor);
-    FillRect(dc, &accent, accentBrush);
-    DeleteObject(accentBrush);
+    SelectObject(dc, context->bodyFont);
+    DrawTextW(dc, text, -1, &label, (isNav ? DT_LEFT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE);
+    if ((draw->itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) {
+        RECT focus = draw->rcItem;
+        InflateRect(&focus, -3, -3);
+        DrawFocusRect(dc, &focus);
+    }
+    if (state) RestoreDC(dc, state);
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
@@ -403,9 +417,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
 
     switch (message) {
     case WM_CREATE: {
-        context->contentBrush = CreateSolidBrush(ContentColor);
-        context->editBrush = CreateSolidBrush(RGB(244, 251, 248));
-        RecreateFonts(context);
+        INITCOMMONCONTROLSEX commonControls{ sizeof(commonControls), ICC_HOTKEY_CLASS };
+        InitCommonControlsEx(&commonControls);
 
         const wchar_t* navLabels[PageCount] = {
             L"基础设置", L"桌面整理", L"桌面搜索", L"组件",
@@ -414,34 +427,47 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         for (int index = 0; index < PageCount; ++index) {
             context->navButtons[index] = CreateWindowW(L"BUTTON", navLabels[index],
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                16, 88 + index * 48, 140, 38, window,
+                10, 84 + index * 46, 160, 40, window,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(NavBaseId + index)),
                 nullptr, nullptr);
             RegisterPlacement(context, context->navButtons[index],
-                              16, 88 + index * 48, 140, 38);
+                              10, 84 + index * 46, 160, 40);
         }
 
         AddControl(context, 0, L"STATIC", L"基础设置", WS_VISIBLE,
-            208, 32, 470, 30, window);
+            208, 22, 490, 32, window);
         AddControl(context, 0, L"STATIC", L"\u542f\u52a8\u4e0e\u7cfb\u7edf\u884c\u4e3a", WS_VISIBLE,
-            208, 72, 470, 24, window);
+            208, 56, 490, 24, window);
         HWND startup = AddControl(context, 0, L"BUTTON", L"\u5f00\u673a\u542f\u52a8\u684c\u9762\u6574\u7406",
             WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
             226, 118, 360, 34, window, StartupId);
         SendMessageW(startup, BM_SETCHECK, StartupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
         AddControl(context, 1, L"STATIC", L"桌面整理", 0,
-            208, 32, 470, 30, window);
-        AddControl(context, 1, L"STATIC", L"保存当前格子位置、尺寸与文件排序", 0,
-            208, 72, 470, 24, window);
+            208, 22, 490, 32, window);
+        AddControl(context, 1, L"STATIC", L"按类型收纳桌面文件", 0,
+            208, 56, 490, 28, window);
+        AddControl(context, 1, L"STATIC", L"按规则移入实体格子，映射目录保持原位。", 0,
+            226, 108, 450, 28, window);
+        AddControl(context, 1, L"BUTTON", L"预览收纳…",
+            BS_OWNERDRAW | WS_TABSTOP, 226, 144, 160, 38, window, PreviewOrganizeId);
+        AddControl(context, 1, L"BUTTON", L"撤销上次收纳",
+            BS_OWNERDRAW | WS_TABSTOP, 402, 144, 160, 38, window, UndoOrganizeId);
+        AddControl(context, 1, L"STATIC", L"全部格子、桌面图标、时钟与游戏布局", 0,
+            226, 229, 420, 30, window);
         AddControl(context, 1, L"BUTTON", L"备份当前布局",
-            BS_OWNERDRAW | WS_TABSTOP, 226, 118, 160, 42, window, BackupId);
+            BS_OWNERDRAW | WS_TABSTOP, 226, 267, 160, 42, window, BackupId);
         AddControl(context, 1, L"BUTTON", L"还原最近布局",
-            BS_OWNERDRAW | WS_TABSTOP, 402, 118, 160, 42, window, RestoreId);
+            BS_OWNERDRAW | WS_TABSTOP, 402, 267, 160, 42, window, RestoreId);
+        AddControl(context, 1, L"STATIC", L"实体格子保存位置", 0, 226, 352, 450, 28, window);
+        AddControl(context, 1, L"STATIC", L"在文件存储设置中查看路径、切换目录和迁移文件",
+            SS_PATHELLIPSIS, 226, 382, 440, 28, window);
+        AddControl(context, 1, L"BUTTON", L"选择位置并迁移…",
+            BS_OWNERDRAW | WS_TABSTOP, 226, 418, 193, 38, window, StorageId);
 
         AddControl(context, 2, L"STATIC", L"桌面搜索", 0,
-            208, 32, 470, 30, window);
-        AddControl(context, 2, L"STATIC", L"\u4f18\u5148\u4f7f\u7528 Everything\uff0c\u672a\u5b89\u88c5\u65f6\u81ea\u52a8\u4f7f\u7528 Windows \u641c\u7d22", 0,
-            208, 72, 470, 24, window);
+            208, 22, 490, 32, window);
+        AddControl(context, 2, L"STATIC", L"优先使用 Everything，未安装时使用 Windows 搜索", 0,
+            208, 56, 490, 28, window);
         context->searchEdit = AddControl(context, 2, L"EDIT", L"",
             WS_TABSTOP | ES_AUTOHSCROLL, 226, 118, 350, 38, window,
             SearchEditId, WS_EX_CLIENTEDGE);
@@ -451,59 +477,75 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             BS_OWNERDRAW | WS_TABSTOP, 590, 118, 100, 38, window, SearchButtonId);
 
         AddControl(context, 3, L"STATIC", L"组件", 0,
-            208, 32, 470, 30, window);
-        AddControl(context, 3, L"STATIC", L"\u628a\u5e38\u7528\u5de5\u5177\u76f4\u63a5\u6dfb\u52a0\u5230\u684c\u9762\uff0c\u91cd\u590d\u6dfb\u52a0\u4e0d\u4f1a\u521b\u5efa\u526f\u672c", 0,
-            208, 72, 470, 24, window);
+            208, 22, 490, 32, window);
+        AddControl(context, 3, L"STATIC", L"把常用工具添加到桌面，重复添加不会创建副本", 0,
+            208, 56, 490, 28, window);
         AddControl(context, 3, L"STATIC", L"番茄时钟", 0,
             226, 108, 180, 28, window);
-        AddControl(context, 3, L"STATIC", L"25 分钟专注 / 5 分钟休息，支持暂停、重置与重启恢复", 0,
-            226, 136, 310, 26, window);
+        AddControl(context, 3, L"STATIC", L"25 分钟专注 / 5 分钟休息，支持暂停与重置", 0,
+            226, 136, 310, 30, window);
         AddControl(context, 3, L"BUTTON", L"添加 / 显示",
             BS_OWNERDRAW | WS_TABSTOP, 540, 112, 150, 38, window, PomodoroId);
         AddControl(context, 3, L"STATIC", L"Todo List", 0,
-            226, 194, 180, 28, window);
-        AddControl(context, 3, L"STATIC", L"支持优先级、截止日期、过期提示与排序，自动保存", 0,
-            226, 222, 310, 26, window);
+            226, 220, 180, 28, window);
+        AddControl(context, 3, L"STATIC", L"支持优先级、截止日期与排序", 0,
+            226, 248, 310, 30, window);
         AddControl(context, 3, L"BUTTON", L"添加 / 显示",
-            BS_OWNERDRAW | WS_TABSTOP, 540, 198, 150, 38, window, TodoId);
+            BS_OWNERDRAW | WS_TABSTOP, 540, 224, 150, 38, window, TodoId);
         AddControl(context, 3, L"STATIC", L"\u65f6\u95f4\u7ec4\u4ef6", 0,
-            226, 280, 220, 28, window);
+            226, 332, 220, 28, window);
         AddControl(context, 3, L"STATIC",
-            L"\u663e\u793a\u5f53\u524d\u65f6\u95f4\u3001\u79d2\u6570\u548c\u65e5\u671f\uff0c\u53ef\u79fb\u52a8\u548c\u7f29\u653e", 0,
-            226, 308, 310, 26, window);
+            L"显示当前时间、秒数和日期，可移动缩放", 0,
+            226, 360, 310, 30, window);
         AddControl(context, 3, L"BUTTON", L"\u6dfb\u52a0 / \u663e\u793a",
-            BS_OWNERDRAW | WS_TABSTOP, 540, 284, 150, 38, window, ClockFenceId);
+            BS_OWNERDRAW | WS_TABSTOP, 540, 336, 150, 38, window, ClockFenceId);
         AddControl(context, 3, L"STATIC", L"\u9ed1\u6d1e\u52a8\u6001\u80cc\u666f", 0,
-            226, 366, 220, 28, window);
-        AddControl(context, 3, L"STATIC", L"\u5f15\u529b\u900f\u955c\u3001\u5438\u79ef\u76d8\u4e0e HDR Bloom \u5168\u5c4f\u684c\u9762\u80cc\u666f\uff0c\u70b9\u51fb\u5f00\u542f\u6216\u5173\u95ed", 0,
-            226, 394, 310, 26, window);
+            226, 444, 220, 28, window);
+        AddControl(context, 3, L"STATIC", L"引力透镜、吸积盘与 HDR Bloom 背景", 0,
+            226, 472, 310, 30, window);
         AddControl(context, 3, L"BUTTON", L"\u5f00\u542f / \u5173\u95ed",
-            BS_OWNERDRAW | WS_TABSTOP, 540, 370, 150, 38, window, BlackHoleId);
+            BS_OWNERDRAW | WS_TABSTOP, 540, 448, 150, 38, window, BlackHoleId);
 
         AddControl(context, 4, L"STATIC", L"\u622a\u56fe\u4e0e\u8d34\u56fe", 0,
-            208, 32, 470, 30, window);
-        AddControl(context, 4, L"STATIC", L"\u6846\u9009\u540e\u53ef\u590d\u5236\u3001\u4fdd\u5b58 PNG\u3001\u8d34\u56fe\u5230\u684c\u9762\uff0c\u4e5f\u53ef\u4f7f\u7528 Ctrl+Shift+A", 0,
-            208, 78, 470, 48, window);
+            208, 22, 490, 32, window);
+        AddControl(context, 4, L"STATIC", L"框选后可标注、复制、保存 PNG 或贴图到桌面", 0,
+            208, 56, 490, 28, window);
+        AddControl(context,4,L"STATIC",GetPropW(FindWindowW(L"DeskTodoNext_Overlay",nullptr),L"DeskTodoQuickTranslateKey")
+            ? L"原位贴译：Ctrl + Alt + T 后框选，空格切换原图。"
+            : L"Ctrl + Alt + T 已被占用。普通截图框选后按 T 可直接贴译。",
+            0,226,279,466,46,window);
+        AddControl(context, 4, L"STATIC", L"\u622a\u56fe\u5feb\u6377\u952e", 0,
+            226, 116, 180, 32, window);
+        context->screenshotHotkeyEdit = AddControl(context, 4, HOTKEY_CLASSW, L"",
+            WS_TABSTOP, 456, 110, 234, 38, window, ScreenshotHotkeyId,
+            WS_EX_CLIENTEDGE);
+        context->updatingScreenshotHotkey = true;
+        SetScreenshotHotkeyControl(context->screenshotHotkeyEdit,
+                                   LoadScreenshotHotkeyConfig());
+        context->updatingScreenshotHotkey = false;
+        AddControl(context, 4, L"STATIC", L"\u6309\u4e0b\u7ec4\u5408\u952e\u540e\u7acb\u5373\u751f\u6548", 0,
+            226, 153, 360, 28, window);
         AddControl(context, 4, L"BUTTON", L"\u5f00\u59cb\u622a\u56fe",
-            BS_OWNERDRAW | WS_TABSTOP, 226, 150, 160, 42, window, ScreenshotId);
+            BS_OWNERDRAW | WS_TABSTOP, 226, 192, 160, 40, window, ScreenshotId);
+        AddControl(context, 4, L"BUTTON", L"\u6062\u590d\u9ed8\u8ba4",
+            BS_OWNERDRAW | WS_TABSTOP, 402, 192, 160, 40, window, ScreenshotHotkeyResetId);
 
         AddControl(context, 5, L"STATIC", L"\u5c40\u57df\u7f51\u5feb\u4f20", 0,
-            208, 32, 470, 30, window);
-        AddControl(context, 5, L"STATIC", L"\u786e\u4fdd\u624b\u673a\u4e0e\u7535\u8111\u8fde\u63a5\u540c\u4e00 Wi-Fi\uff0c\u6253\u5f00\u540e\u6309\u9875\u9762\u63d0\u793a\u4f20\u8f93\u6587\u4ef6\u3002", 0,
-            208, 78, 470, 48, window);
+            208, 22, 490, 32, window);
+        AddControl(context, 5, L"STATIC", L"手机与电脑连接同一 Wi-Fi，扫码即可双向传输文件", 0,
+            208, 56, 490, 28, window);
         AddControl(context, 5, L"BUTTON", L"\u6253\u5f00\u5feb\u4f20",
-            BS_OWNERDRAW | WS_TABSTOP, 226, 150, 160, 42, window, LanTransferId);
+            BS_OWNERDRAW | WS_TABSTOP, 226, 116, 160, 42, window, LanTransferId);
 
         AddControl(context, 6, L"STATIC", L"关于", 0,
-            208, 32, 470, 30, window);
+            208, 22, 490, 32, window);
         AddControl(context, 6, L"STATIC", L"DeskTodo.Next 1.7", 0,
-            226, 88, 420, 28, window);
-        AddControl(context, 6, L"STATIC", L"\u539f\u751f Windows \u684c\u9762\u6574\u7406\u3001\u6587\u4ef6\u5939\u6620\u5c04\u3001\u5e03\u5c40\u7ba1\u7406\u4e0e\u684c\u9762\u7ec4\u4ef6\u3002", 0,
-            226, 126, 450, 28, window);
+            226, 108, 420, 28, window);
+        AddControl(context, 6, L"STATIC", L"原生 Windows 桌面整理、文件夹映射与桌面组件。", 0,
+            226, 140, 450, 32, window);
         AddControl(context, 6, L"BUTTON", L"查看版本信息",
             BS_OWNERDRAW | WS_TABSTOP, 226, 178, 160, 42, window, AboutId);
 
-        LayoutControls(context);
         ShowPage(context, 0);
         ApplyDarkTheme(window);
         return 0;
@@ -513,97 +555,42 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         HDC dc = BeginPaint(window, &paint);
         RECT client{};
         GetClientRect(window, &client);
-        HBRUSH content = CreateSolidBrush(WindowColor);
-        HBRUSH sidebar = CreateSolidBrush(SidebarColor);
-        FillRect(dc, &client, content);
-        const float scale = context ? context->layoutScale : 1.0f;
-        const int sidebarWidth = SettingsWindowLayout::Scale(180, scale);
-        RECT sidebarRect{ 0, 0, sidebarWidth, client.bottom };
-        FillRect(dc, &sidebarRect, sidebar);
-        RECT contentRect{ sidebarWidth, 0, client.right, client.bottom };
-        HBRUSH contentPanel = CreateSolidBrush(ContentColor);
-        FillRect(dc, &contentRect, contentPanel);
-        DeleteObject(content);
-        DeleteObject(sidebar);
-        DeleteObject(contentPanel);
+        const auto px = [&](int n) { return SettingsWindowLayout::Scale(n, context->layoutScale); };
+        const int sidebarWidth = px(180);
+        auto fill = [&](RECT r, COLORREF color) {
+            SetDCBrushColor(dc, color);
+            FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        };
+        fill({0, 0, sidebarWidth, client.bottom}, SidebarColor);
+        fill({sidebarWidth, 0, sidebarWidth+1, client.bottom}, Edge);
+        fill({sidebarWidth+1, 0, client.right, client.bottom}, Canvas);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, Ink);
+        RECT brand{px(22), px(22), sidebarWidth, px(54)};
+        auto old = SelectObject(dc, context->headingFont);
+        DrawTextW(dc, L"DeskTodo", -1, &brand, DT_LEFT | DT_SINGLELINE);
+        RECT subtitle{px(22), px(56), sidebarWidth, px(80)};
+        SelectObject(dc, context->bodyFont);
+        SetTextColor(dc, Secondary);
+        DrawTextW(dc, L"桌面工具", -1, &subtitle, DT_LEFT | DT_SINGLELINE);
+        SelectObject(dc, old);
 
-        RECT headerStrip{ 0, 0, sidebarWidth, SettingsWindowLayout::Scale(64, scale) };
-        HBRUSH headerBrush = CreateSolidBrush(RGB(225, 246, 239));
-        FillRect(dc, &headerStrip, headerBrush);
-        DeleteObject(headerBrush);
-
-        RECT highlight{ 0, SettingsWindowLayout::Scale(64, scale), sidebarWidth, SettingsWindowLayout::Scale(68, scale) };
-        HBRUSH highlightBrush = CreateSolidBrush(SidebarAccentColor);
-        FillRect(dc, &highlight, highlightBrush);
-        DeleteObject(highlightBrush);
-
-        if (context) {
-            RECT brandArea{ SettingsWindowLayout::Scale(18, scale), SettingsWindowLayout::Scale(16, scale),
-                            sidebarWidth - SettingsWindowLayout::Scale(14, scale), SettingsWindowLayout::Scale(56, scale) };
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, TextColor);
-            HFONT oldFont = static_cast<HFONT>(SelectObject(dc, context->headingFont));
-            DrawTextW(dc, L"DeskTodo", -1, &brandArea, DT_LEFT | DT_TOP | DT_SINGLELINE);
-            RECT brandSubtitle = { SettingsWindowLayout::Scale(18, scale), SettingsWindowLayout::Scale(38, scale),
-                                   sidebarWidth - SettingsWindowLayout::Scale(14, scale), SettingsWindowLayout::Scale(58, scale) };
-            SetTextColor(dc, MutedTextColor);
-            DrawTextW(dc, L"控制台", -1, &brandSubtitle, DT_LEFT | DT_TOP | DT_SINGLELINE);
-            SelectObject(dc, oldFont);
+        auto card = [&](int top, int bottom) {
+            RECT r{px(204), px(top) - context->scrollOffset, client.right - px(24),
+                px(bottom) - context->scrollOffset};
+            if (RectVisible(dc, &r)) Tile(dc, r, Surface, Edge, px(8));
+        };
+        switch (context->activePage) {
+        case 0: card(90, 180); break;
+        case 1: card(90, 202); card(212, 326); card(336, 474); break;
+        case 2: card(90, 182); break;
+        case 3:
+            for (int i = 0; i < 4; ++i) card(90 + 112*i, 192 + 112*i);
+            break;
+        case 4: card(90, 250); card(260, 334); break;
+        case 5: card(90, 184); break;
+        case 6: card(90, 240); break;
         }
-
-        if (context) {
-            const int left = sidebarWidth + SettingsWindowLayout::Scale(20, scale);
-            const int right = client.right - SettingsWindowLayout::Scale(20, scale);
-            const int top = SettingsWindowLayout::Scale(84, scale);
-            const int gap = SettingsWindowLayout::Scale(16, scale);
-
-            const int scroll = context->scrollOffset;
-            const int radius = SettingsWindowLayout::Scale(14, scale);
-            auto card = [&](int x, int y, int w, int h) {
-                RECT r{ x, y - scroll, x + w, y + h - scroll };
-                if (r.bottom > top && r.top < client.bottom) DrawCard(dc, r, radius);
-            };
-
-            switch (context->activePage) {
-            case 0:
-                card(left, top, right - left, SettingsWindowLayout::Scale(96, scale));
-                break;
-            case 1:
-                card(left, top, right - left, SettingsWindowLayout::Scale(104, scale));
-                break;
-            case 2:
-                card(left, top, right - left, SettingsWindowLayout::Scale(104, scale));
-                break;
-            case 3: {
-                const int row = SettingsWindowLayout::Scale(86, scale);
-                card(left, top, right - left, row);
-                card(left, top + SettingsWindowLayout::Scale(96, scale), right - left, row);
-                card(left, top + SettingsWindowLayout::Scale(192, scale), right - left, row);
-                break;
-            }
-            case 4:
-                card(left, top, right - left, SettingsWindowLayout::Scale(122, scale));
-                break;
-            case 5:
-                card(left, top, right - left, SettingsWindowLayout::Scale(122, scale));
-                break;
-            case 6:
-                card(left, top, right - left, SettingsWindowLayout::Scale(148, scale));
-                break;
-            default:
-                break;
-            }
-        }
-
-        HPEN divider = CreatePen(PS_SOLID, 1, DividerColor);
-        HPEN oldPen = static_cast<HPEN>(SelectObject(dc, divider));
-        MoveToEx(dc, sidebarWidth, 0, nullptr); LineTo(dc, sidebarWidth, client.bottom);
-        MoveToEx(dc, SettingsWindowLayout::Scale(216, scale),
-                 SettingsWindowLayout::Scale(68, scale), nullptr);
-        LineTo(dc, client.right - SettingsWindowLayout::Scale(30, scale),
-               SettingsWindowLayout::Scale(68, scale));
-        SelectObject(dc, oldPen);
-        DeleteObject(divider);
         EndPaint(window, &paint);
         return 0;
     }
@@ -626,27 +613,23 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case BackupId: {
-            const std::wstring path = LayoutBackupDialog::SelectSavePath(window);
-            if (path.empty()) return 0;
-            const bool ok = context->manager && context->manager->BackupLayout(path);
-            MessageBoxW(window, ok ? L"\u5f53\u524d\u5e03\u5c40\u5df2\u5907\u4efd\u3002" : L"\u5e03\u5c40\u5907\u4efd\u5931\u8d25\u3002", L"DeskTodo",
-                        MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+        case StorageId:
+            PostMessageW(context->owner, WM_DESKTODO_STORAGE, 0, 0);
+            DestroyWindow(window);
             return 0;
-        }
+        case UndoOrganizeId:
+            PostMessageW(context->owner, WM_DESKTODO_UNDO_ORGANIZE, 0, 0);
+            DestroyWindow(window);
+            return 0;
+        case PreviewOrganizeId:
+            PostMessageW(context->owner, WM_DESKTODO_PREVIEW_ORGANIZE, 0, 0);
+            DestroyWindow(window);
+            return 0;
+        case BackupId:
         case RestoreId:
-            {
-            const std::wstring path = LayoutBackupDialog::SelectOpenPath(window);
-            if (path.empty()) return 0;
-            if (MessageBoxW(window, L"确定使用最近备份覆盖当前布局吗？", L"还原布局",
-                            MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                const bool ok = context->manager && context->manager->RestoreLayout(path);
-                MessageBoxW(window, ok ? L"\u5e03\u5c40\u5df2\u8fd8\u539f\u3002" : L"\u6ca1\u6709\u53ef\u7528\u7684\u5e03\u5c40\u5907\u4efd\u3002", L"DeskTodo",
-                            MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
-                InvalidateRect(context->owner, nullptr, FALSE);
-            }
+            PostMessageW(context->owner, WM_COMMAND, LOWORD(wp) == BackupId ? 3008 : 3009, 0);
+            DestroyWindow(window);
             return 0;
-            }
         case SearchButtonId: {
             wchar_t query[2048]{};
             const int queryLength = GetDlgItemTextW(
@@ -657,9 +640,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             const std::wstring searchQuery(query);
-            std::thread([window, searchQuery]() {
-                SearchEverything(window, searchQuery);
-            }).detach();
+            try {
+                std::thread([searchQuery]() {
+                    // The settings HWND may be destroyed before discovery ends.
+                    try { SearchEverything(nullptr, searchQuery); }
+                    catch (...) { MessageBoxW(nullptr, L"搜索启动失败，请稍后重试。", L"桌面搜索", MB_OK | MB_ICONERROR); }
+                }).detach();
+            } catch (...) { MessageBoxW(window, L"无法启动搜索，请稍后重试。", L"桌面搜索", MB_OK | MB_ICONERROR); }
             return 0;
         }
         case PomodoroId:
@@ -678,6 +665,21 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             BlackHoleSettingsWindow::Show(context->owner);
             DestroyWindow(window);
             return 0;
+        case ScreenshotHotkeyId:
+            if (HIWORD(wp) == EN_CHANGE && !context->updatingScreenshotHotkey) {
+                ApplyScreenshotHotkey(context, context->screenshotHotkeyEdit,
+                                     ReadScreenshotHotkeyControl(context->screenshotHotkeyEdit));
+            }
+            return 0;
+        case ScreenshotHotkeyResetId: {
+            const ScreenshotHotkeyConfig defaults;
+            if (ApplyScreenshotHotkey(context, context->screenshotHotkeyEdit, defaults)) {
+                context->updatingScreenshotHotkey = true;
+                SetScreenshotHotkeyControl(context->screenshotHotkeyEdit, defaults);
+                context->updatingScreenshotHotkey = false;
+            }
+            return 0;
+        }
         case ScreenshotId:
             PostMessageW(context->owner, WM_DESKTODO_START_CAPTURE, 0, 0);
             DestroyWindow(window);
@@ -694,33 +696,24 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN:
-        SetTextColor(reinterpret_cast<HDC>(wp), TextColor);
-        SetBkColor(reinterpret_cast<HDC>(wp), ContentColor);
-        return reinterpret_cast<LRESULT>(context ? context->contentBrush : nullptr);
-    case WM_CTLCOLOREDIT:
-        SetTextColor(reinterpret_cast<HDC>(wp), TextColor);
-        SetBkColor(reinterpret_cast<HDC>(wp), CardColor);
-        return reinterpret_cast<LRESULT>(context ? context->editBrush : nullptr);
-    case WM_ERASEBKGND: {
+    case WM_CTLCOLORBTN: {
+        const auto& controls = context->pageControls[context->activePage];
+        const auto control = reinterpret_cast<HWND>(lp);
+        const bool heading = !controls.empty() && controls[0] == control;
+        const bool subtitle = controls.size() > 1 && controls[1] == control && context->activePage != 6;
         HDC dc = reinterpret_cast<HDC>(wp);
-        RECT client{};
-        GetClientRect(window, &client);
-        HBRUSH content = CreateSolidBrush(WindowColor);
-        HBRUSH sidebar = CreateSolidBrush(SidebarColor);
-        FillRect(dc, &client, content);
-        const int sidebarWidth = SettingsWindowLayout::Scale(180,
-            context ? context->layoutScale : 1.0f);
-        RECT sidebarRect{ 0, 0, sidebarWidth, client.bottom };
-        FillRect(dc, &sidebarRect, sidebar);
-        RECT contentRect{ sidebarWidth, 0, client.right, client.bottom };
-        HBRUSH contentPanel = CreateSolidBrush(ContentColor);
-        FillRect(dc, &contentRect, contentPanel);
-        DeleteObject(content);
-        DeleteObject(sidebar);
-        DeleteObject(contentPanel);
-        return 1;
+        SetTextColor(dc, subtitle ? Secondary : Ink);
+        SetBkMode(dc, TRANSPARENT);
+        SetDCBrushColor(dc, heading || subtitle ? Canvas : Surface);
+        return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
+    case WM_CTLCOLOREDIT:
+        SetTextColor(reinterpret_cast<HDC>(wp), Ink);
+        SetBkColor(reinterpret_cast<HDC>(wp), Surface);
+        return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+    case WM_ERASEBKGND:
+        // WM_PAINT covers both panes and the card backgrounds in a single pass.
+        return 1;
     case WM_CLOSE:
         DestroyWindow(window);
         return 0;
@@ -791,8 +784,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     case WM_NCDESTROY:
         activeSettingsWindow = nullptr;
         if (context) {
-            if (context->contentBrush) DeleteObject(context->contentBrush);
-            if (context->editBrush) DeleteObject(context->editBrush);
+            if (context->iconFont) DeleteObject(context->iconFont);
             if (context->bodyFont) DeleteObject(context->bodyFont);
             if (context->headingFont) DeleteObject(context->headingFont);
         }
@@ -861,6 +853,7 @@ void Show(HWND owner, FenceManager* manager) {
             DispatchMessageW(&message);
         }
     }
+    if (IsWindow(settings)) DestroyWindow(settings);
     EnableWindow(owner, TRUE);
     if (quitRequested) {
         PostQuitMessage(static_cast<int>(message.wParam));

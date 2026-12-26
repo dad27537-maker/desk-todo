@@ -184,6 +184,14 @@ public:
     }
 
     bool SkipValue() {
+        // Unknown extension fields still need bounded nesting: a damaged
+        // configuration must not exhaust the UI thread's stack on startup.
+        if (depth_ >= 64) return false;
+        struct DepthScope {
+            size_t& depth;
+            explicit DepthScope(size_t& value) : depth(value) { ++depth; }
+            ~DepthScope() { --depth; }
+        } scope(depth_);
         SkipWhitespace();
         if (position_ >= text_.size()) return false;
         if (text_[position_] == L'"') {
@@ -268,6 +276,7 @@ private:
 
     const std::wstring& text_;
     size_t position_ = 0;
+    size_t depth_ = 0;
 };
 
 bool ParseInteger(JsonReader& reader, int& value) {
@@ -325,7 +334,7 @@ bool ParseBooleanArray(JsonReader& reader, std::vector<bool>& values) {
 std::wstring JsonSerialize(const std::vector<Fence>& fences) {
     std::wostringstream os;
     os << L"{\n";
-    os << L"  \"version\": 9,\n";
+    os << L"  \"version\": 10,\n";
     os << L"  \"coordinateSpace\": \"monitorRelative96Dpi\",\n";
     os << L"  \"fences\": [\n";
     for (size_t i = 0; i < fences.size(); ++i) {
@@ -343,9 +352,26 @@ std::wstring JsonSerialize(const std::vector<Fence>& fences) {
         os << L"      \"collapsed\": " << (f.collapsed ? L"true" : L"false") << L",\n";
         os << L"      \"sortByExtension\": " << (f.sortByExtension ? L"true" : L"false") << L",\n";
         os << L"      \"expandedHeight\": " << f.expandedHeight << L",\n";
+        os << L"      \"snapMode\": " << static_cast<int>(f.snapMode) << L",\n";
+        os << L"      \"organizeCategory\": \"" << JsonEscape(f.organizeCategory) << L"\",\n";
+        auto writeStrings = [&](const wchar_t* key, const std::vector<std::wstring>& values) {
+            os << L"      \"" << key << L"\": [";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) os << L", ";
+                os << L"\"" << JsonEscape(values[i]) << L"\"";
+            }
+            os << L"],\n";
+        };
+        writeStrings(L"organizeExtensions", f.organizeExtensions);
+        writeStrings(L"lastOrganizedPaths", f.lastOrganizedPaths);
         os << L"      \"zOrder\": " << f.zOrder << L",\n";
         os << L"      \"folderPath\": \"" << JsonEscape(f.folderPath) << L"\",\n";
-        os << L"      \"isMappedFolder\": " << (f.isMappedFolder ? L"true" : L"false") << L",\n";
+        // Older readers must treat physical directories as mappings or
+        // their startup migration will unpack the whole tree onto Desktop.
+        os << L"      \"isMappedFolder\": " << (f.UsesDirectory() ? L"true" : L"false") << L",\n";
+        os << L"      \"managedStorage\": " << (f.IsManaged() ? L"true" : L"false") << L",\n";
+        os << L"      \"migrationPending\": " << (f.migrationPending ? L"true" : L"false") << L",\n";
+        os << L"      \"pendingDirectory\": \"" << JsonEscape(f.pendingDirectory) << L"\",\n";
         const wchar_t* kind = f.kind == FenceKind::Game
             ? L"game"
             : (f.kind == FenceKind::Clock ? L"clock" : L"standard");
@@ -470,6 +496,17 @@ bool ParseFence(JsonReader& reader, Fence& fence) {
             if (!reader.ParseBoolean(fence.locked)) return false;
         } else if (key == L"collapsed") {
             if (!reader.ParseBoolean(fence.collapsed)) return false;
+        } else if (key == L"snapMode") {
+            int mode = 0;
+            if (!ParseInteger(reader, mode)) return false;
+            if (mode >= 0 && mode <= static_cast<int>(FenceSnapMode::Free))
+                fence.snapMode = static_cast<FenceSnapMode>(mode);
+        } else if (key == L"organizeCategory") {
+            if (!reader.ParseString(fence.organizeCategory)) return false;
+        } else if (key == L"organizeExtensions") {
+            if (!ParseStringArray(reader, fence.organizeExtensions)) return false;
+        } else if (key == L"lastOrganizedPaths") {
+            if (!ParseStringArray(reader, fence.lastOrganizedPaths)) return false;
         } else if (key == L"sortByExtension") {
             if (!reader.ParseBoolean(fence.sortByExtension)) return false;
         } else if (key == L"expandedHeight") {
@@ -480,6 +517,12 @@ bool ParseFence(JsonReader& reader, Fence& fence) {
             if (!reader.ParseString(fence.folderPath)) return false;
         } else if (key == L"isMappedFolder") {
             if (!reader.ParseBoolean(fence.isMappedFolder)) return false;
+        } else if (key == L"managedStorage") {
+            if (!reader.ParseBoolean(fence.managedStorage)) return false;
+        } else if (key == L"migrationPending") {
+            if (!reader.ParseBoolean(fence.migrationPending)) return false;
+        } else if (key == L"pendingDirectory") {
+            if (!reader.ParseString(fence.pendingDirectory)) return false;
         } else if (key == L"kind") {
             std::wstring kind;
             if (!reader.ParseString(kind)) return false;
@@ -594,6 +637,7 @@ bool ParseFence(JsonReader& reader, Fence& fence) {
         if (!reader.Consume(L',')) return false;
     }
 
+    if (fence.managedStorage && fence.kind == FenceKind::Standard) fence.isMappedFolder = false;
     const long long right = static_cast<long long>(x) + width;
     const long long bottom = static_cast<long long>(y) + height;
     if (right < (std::numeric_limits<LONG>::min)() ||

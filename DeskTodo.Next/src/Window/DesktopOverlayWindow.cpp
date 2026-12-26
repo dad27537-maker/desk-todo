@@ -1,4 +1,7 @@
 #include "DesktopOverlayWindow.h"
+#include "Rendering/OverlayBounds.h"
+#include <dwmapi.h>
+#include "OrganizationDialog.h"
 #include "App/AppCommand.h"
 #include "Managers/FenceManager.h"
 #include "Services/MonitorService.h"
@@ -10,6 +13,7 @@
 #include "Services/DesktopShellService.h"
 #include "Services/DesktopIconLayoutService.h"
 #include "Services/IconCache.h"
+#include "Services/OleFileMoveCompletion.h"
 #include "Services/LayoutBackupDialog.h"
 #include "Services/ShellIntegrationService.h"
 #include "Window/SettingsWindow.h"
@@ -20,12 +24,14 @@
 #include "Components/BlackHole/BlackHoleBackground.h"
 #include "Window/BlackHoleSettingsWindow.h"
 #include "Window/ScreenshotTool.h"
+#include "Window/TranslationWindow.h"
 #include <windowsx.h>
 #include <dbt.h>
 #include <filesystem>
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shldisp.h>
 #include <commctrl.h>
 #include <algorithm>
 #include <cstring>
@@ -35,6 +41,7 @@ static const wchar_t WINDOW_CLASS[] = L"DeskTodoNext_Overlay";
 static constexpr int DRAG_START_THRESHOLD = 4;
 static constexpr int ITEM_DRAG_START_THRESHOLD = 4;
 static constexpr UINT_PTR LOGICAL_ICON_SYNC_TIMER_ID = 1006;
+static constexpr UINT_PTR DESKTOP_LAYER_TIMER_ID = 1104;
 static constexpr UINT_PTR CAPTURE_START_TIMER_ID = 1008;
 static constexpr UINT_PTR DISPLAY_TOPOLOGY_TIMER_ID = 1009;
 static constexpr UINT WM_DESKTODO_DESKTOP_VIEW_EVENT = WM_APP + 70;
@@ -42,6 +49,7 @@ static constexpr UINT WM_DESKTODO_ASYNC_SHOW = WM_APP + 71;
 static constexpr UINT WM_DESKTODO_ASYNC_SETTINGS = WM_APP + 72;
 static HWND desktopViewEventOverlay = nullptr;
 static HWND desktopViewEventListView = nullptr;
+static bool desktopEventQueued = false;
 
 static void CALLBACK DesktopViewWinEventProc(
     HWINEVENTHOOK, DWORD event, HWND eventWindow,
@@ -54,20 +62,11 @@ static void CALLBACK DesktopViewWinEventProc(
         (objectId != OBJID_CLIENT && objectId != OBJID_WINDOW)) {
         return;
     }
-    if (eventWindow != desktopViewEventListView) {
-        wchar_t className[64]{};
-        if (!eventWindow ||
-            !GetClassNameW(
-                eventWindow, className,
-                static_cast<int>(_countof(className))) ||
-            _wcsicmp(className, WC_LISTVIEWW) != 0) {
-            return;
-        }
-        desktopViewEventListView = eventWindow;
-    }
-    PostMessageW(
-        desktopViewEventOverlay,
-        WM_DESKTODO_DESKTOP_VIEW_EVENT, 0, 0);
+    // Other ListViews (including Explorer windows) can share the shell
+    // thread. Only a verified desktop view may request reconciliation.
+    if (eventWindow != desktopViewEventListView || desktopEventQueued) return;
+    desktopEventQueued = PostMessageW(desktopViewEventOverlay,
+        WM_DESKTODO_DESKTOP_VIEW_EVENT, 0, 0) != FALSE;
 }
 
 class DesktopOverlayWindow::DropTarget final : public IDropTarget {
@@ -99,45 +98,79 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE DragEnter(
-        IDataObject* dataObject, DWORD, POINTL point,
+        IDataObject* dataObject, DWORD keys, POINTL point,
         DWORD* effect) override {
         acceptsFiles_ = HasFileDrop(dataObject);
-        if (effect) {
-            *effect = acceptsFiles_
-                ? ResolveEffect(*effect, ToPoint(point))
-                : DROPEFFECT_NONE;
-        }
-        return S_OK;
+        return DragOver(keys, point, effect);
     }
 
     HRESULT STDMETHODCALLTYPE DragOver(
-        DWORD, POINTL point, DWORD* effect) override {
+        DWORD keys, POINTL point, DWORD* effect) override {
         if (effect) {
             *effect = acceptsFiles_
-                ? ResolveEffect(*effect, ToPoint(point))
+                ? ResolveEffect(*effect, ToPoint(point), keys)
                 : DROPEFFECT_NONE;
+            UpdateHint(*effect != DROPEFFECT_NONE, ToPoint(point));
         }
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE DragLeave() override {
+        UpdateHint(false, {});
         acceptsFiles_ = false;
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE Drop(
-        IDataObject* dataObject, DWORD, POINTL point,
+        IDataObject* dataObject, DWORD keys, POINTL point,
         DWORD* effect) override {
+        if (inDrop_) {
+            if (effect) *effect = DROPEFFECT_NONE;
+            return S_FALSE;
+        }
+        struct DropGuard {
+            bool& active;
+            explicit DropGuard(bool& value) : active(value) { active = true; }
+            ~DropGuard() { active = false; }
+        } guard(inDrop_);
+        UpdateHint(false, {});
         const POINT screenPoint = ToPoint(point);
         const DWORD requested = effect ? *effect : DROPEFFECT_COPY;
+        const DWORD resolved = ResolveEffect(requested, screenPoint, keys);
+        if (resolved == DROPEFFECT_NONE) {
+            if (effect) *effect = DROPEFFECT_NONE;
+            return S_FALSE;
+        }
         std::vector<std::wstring> paths =
             ExtractDroppedPaths(dataObject);
 
-        const bool handled = owner_ && !paths.empty() &&
-            owner_->HandleDroppedPaths(paths, screenPoint);
+        const bool mapped = [&] {
+            const auto hit = owner_->fenceManager->HitTest(screenPoint);
+            const Fence* target = owner_->fenceManager->GetFenceById(hit.fenceId);
+            return target && target->UsesDirectory();
+        }();
+        if (mapped && resolved == DROPEFFECT_COPY) {
+            acceptsFiles_ = false;
+            const auto hit = owner_->fenceManager->HitTest(screenPoint);
+            const auto folder = owner_->fenceManager->GetFenceById(hit.fenceId)->folderPath;
+            return ExplorerDesktopDrop::CopyToFolder(folder, dataObject, point, effect);
+        }
+        auto completion = mapped
+            ? OleFileMoveCompletion::Begin(dataObject, paths.size()) : nullptr;
+        bool handled = owner_ && !paths.empty() &&
+            owner_->HandleDroppedPaths(paths, screenPoint, completion);
+        if (completion && !handled) completion->Finish(false);
+        if (completion && !completion->async) {
+            // Keep the source's synchronous Drop alive, but perform all file
+            // I/O on the same worker queue and continue dispatching UI input.
+            // No fence/item pointer crosses this reentrant message pump.
+            handled = completion->WaitWithMessagePump() && handled;
+        }
         if (effect) {
-            *effect = handled
-                ? ResolveEffect(requested, screenPoint)
+            // This target already moves filesystem objects itself. Returning
+            // MOVE asks conventional sources to delete them a second time.
+            *effect = handled && !mapped
+                ? resolved
                 : DROPEFFECT_NONE;
         }
         acceptsFiles_ = false;
@@ -272,7 +305,18 @@ private:
         return paths;
     }
 
-    DWORD ResolveEffect(DWORD allowed, POINT screenPoint) const {
+    void UpdateHint(bool accepted, POINT point) {
+        if (!owner_) return;
+        auto& id = owner_->externalDropFenceId;
+        const auto next = accepted ? owner_->fenceManager->HitTest(point).fenceId : std::wstring{};
+        if (next == id && (id.empty() ||
+            (owner_->externalDropPoint.x == point.x && owner_->externalDropPoint.y == point.y))) return;
+        id = next;
+        owner_->externalDropPoint = point;
+        owner_->RequestRedraw();
+    }
+
+    DWORD ResolveEffect(DWORD allowed, POINT screenPoint, DWORD keys) const {
         if (!owner_ || owner_->displayTopologyDirty) return DROPEFFECT_NONE;
         const auto hit = owner_->fenceManager->HitTest(screenPoint);
         if (!hit.hit || hit.area != FenceHitArea::Content) {
@@ -283,14 +327,12 @@ private:
         if (!fence || fence->collapsed) return DROPEFFECT_NONE;
         if (fence->kind == FenceKind::Clock) return DROPEFFECT_NONE;
 
-        const DWORD preferred =
-            fence->isMappedFolder ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
-        if (allowed & preferred) return preferred;
-        if (!fence->isMappedFolder && (allowed & DROPEFFECT_LINK)) {
-            return DROPEFFECT_LINK;
+        if (fence->UsesDirectory()) {
+            if (keys & MK_CONTROL) return allowed & DROPEFFECT_COPY;
+            return allowed & DROPEFFECT_MOVE;
         }
+        // Logical grouping preserves the source.
         if (allowed & DROPEFFECT_COPY) return DROPEFFECT_COPY;
-        if (allowed & DROPEFFECT_MOVE) return DROPEFFECT_MOVE;
         if (allowed & DROPEFFECT_LINK) return DROPEFFECT_LINK;
         return DROPEFFECT_NONE;
     }
@@ -299,60 +341,97 @@ private:
     LONG references_ = 1;
     DesktopOverlayWindow* owner_ = nullptr;
     bool acceptsFiles_ = false;
+    bool inDrop_ = false;
 };
 
 static bool TryGetOverlayPointer(HWND, POINT& point) {
     return GetPhysicalCursorPos(&point) == TRUE;
 }
 
+static const wchar_t POPUP_MENU_HOST_CLASS[] =
+    L"DeskTodoNext_PopupMenuHost";
+
+static LRESULT CALLBACK PopupMenuHostWndProc(
+    HWND window, UINT message, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(window, message, wp, lp);
+}
+
+static HWND CreatePopupMenuHost(HWND owner) {
+    static ATOM registered = 0;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = PopupMenuHostWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = POPUP_MENU_HOST_CLASS;
+        registered = RegisterClassExW(&wc);
+        if (!registered && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return nullptr;
+        }
+    }
+
+    // This window is intentionally a 1x1 tool window outside the visible
+    // desktop. It is used only as the foreground owner required by the
+    // Win32 popup-menu loop; the full-screen desktop overlay never becomes
+    // the active/foreground window.
+    return CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        POPUP_MENU_HOST_CLASS, L"",
+        WS_POPUP,
+        -32000, -32000, 1, 1,
+        nullptr, nullptr, GetModuleHandleW(nullptr), owner);
+}
+
 static UINT TrackForegroundPopupMenu(HWND owner, HMENU menu, UINT flags,
                                      POINT point) {
     if (!owner || !menu) return 0;
     const HWND previousForeground = GetForegroundWindow();
-    const LONG_PTR originalStyle = GetWindowLongPtrW(owner, GWL_EXSTYLE);
-    const bool hadNoActivate = (originalStyle & WS_EX_NOACTIVATE) != 0;
-    if (hadNoActivate) {
-        SetWindowLongPtrW(owner, GWL_EXSTYLE,
-                          originalStyle & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
-        SetWindowPos(owner, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
-                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    HWND menuOwner = CreatePopupMenuHost(owner);
+    const bool hasMenuHost = menuOwner && IsWindow(menuOwner);
+    if (!hasMenuHost) menuOwner = owner;
+
+    if (hasMenuHost) {
+        SetWindowPos(
+            menuOwner, HWND_TOP, -32000, -32000, 1, 1,
+            SWP_SHOWWINDOW);
+        SetForegroundWindow(menuOwner);
+    } else {
+        // Last-resort fallback for a failed host creation. This path is only
+        // used during unusual shell/resource failures.
+        const HWND foregroundRoot = previousForeground &&
+            previousForeground != owner && IsWindow(previousForeground)
+            ? GetAncestor(previousForeground, GA_ROOT)
+            : owner;
+        if (foregroundRoot && IsWindow(foregroundRoot)) {
+            menuOwner = foregroundRoot;
+            SetForegroundWindow(menuOwner);
+        }
     }
 
-    // A click on a WS_EX_NOACTIVATE overlay does not grant it foreground
-    // ownership. TrackPopupMenu needs a real foreground owner or Windows can
-    // leave the popup visible when the user clicks another window. Briefly
-    // share the foreground input queue so the transition is accepted even
-    // when another application's window is currently active.
-    const DWORD ownerThread = GetWindowThreadProcessId(owner, nullptr);
-    const DWORD foregroundThread = previousForeground
-        ? GetWindowThreadProcessId(previousForeground, nullptr)
-        : 0;
-    const bool attached = foregroundThread && foregroundThread != ownerThread &&
-        AttachThreadInput(ownerThread, foregroundThread, TRUE) == TRUE;
-    SetForegroundWindow(owner);
-    SetActiveWindow(owner);
-    if (attached) AttachThreadInput(ownerThread, foregroundThread, FALSE);
     const UINT selected = TrackPopupMenuEx(
-        menu, flags | TPM_RETURNCMD, point.x, point.y, owner, nullptr);
-    // Required for owned popup menus: without the benign message, a menu
-    // opened by a no-activate layered window can remain in menu mode and eat
-    // later clicks on desktop/fence title controls.
-    PostMessageW(owner, WM_NULL, 0, 0);
+        menu, flags | TPM_RETURNCMD | TPM_NOANIMATION, point.x, point.y, menuOwner, nullptr);
 
-    if (hadNoActivate && IsWindow(owner)) {
-        SetWindowLongPtrW(owner, GWL_EXSTYLE, originalStyle);
-        SetWindowPos(owner, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
-                     SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    // Required for popup menus: without the benign message, Windows can keep
+    // the menu loop attached to the temporary owner after the menu closes.
+    PostMessageW(menuOwner, WM_NULL, 0, 0);
+
+    if (hasMenuHost) {
+        ShowWindow(menuOwner, SW_HIDE);
     }
-    if (previousForeground && previousForeground != owner &&
+    // Re-activating the notification overflow flyout can leave it in the
+    // captured frame even after the highlighted menu row has faded away.
+    const bool trayCapture = selected == 3010 && (flags & TPM_BOTTOMALIGN);
+    if (!trayCapture && previousForeground && previousForeground != menuOwner &&
         IsWindow(previousForeground)) {
+        const DWORD menuThread = GetWindowThreadProcessId(menuOwner, nullptr);
         const DWORD restoreThread = GetWindowThreadProcessId(previousForeground, nullptr);
-        const bool restoreAttached = restoreThread && restoreThread != ownerThread &&
-            AttachThreadInput(ownerThread, restoreThread, TRUE) == TRUE;
+        const bool restoreAttached = restoreThread && restoreThread != menuThread &&
+            AttachThreadInput(menuThread, restoreThread, TRUE) == TRUE;
         SetForegroundWindow(previousForeground);
-        if (restoreAttached) AttachThreadInput(ownerThread, restoreThread, FALSE);
+        if (restoreAttached) AttachThreadInput(menuThread, restoreThread, FALSE);
+    }
+    if (hasMenuHost) {
+        DestroyWindow(menuOwner);
     }
     return selected;
 }
@@ -364,13 +443,18 @@ DesktopOverlayWindow::~DesktopOverlayWindow() { Destroy(); }
 
 bool DesktopOverlayWindow::Create(HINSTANCE hInst) {
     const auto initialTopology = MonitorService::CaptureTopology();
-    RECT virtualScreen = initialTopology.virtualScreen;
+    // During a dock transition monitor enumeration can fail. A temporary
+    // window size is safe; treating it as a real one-monitor layout is not.
+    RECT virtualScreen = initialTopology.signature.empty()
+        ? MonitorService::GetVirtualScreen() : initialTopology.virtualScreen;
     displayTopologySignature = initialTopology.signature;
     displayTopologySnapshot = initialTopology;
     topologyGeneration = 1;
     topologyReady = false;
-    int w = virtualScreen.right - virtualScreen.left;
-    int h = virtualScreen.bottom - virtualScreen.top;
+    const RECT surface = OverlayBounds(virtualScreen, fenceManager->GetAllFencesRef(),
+                                       fenceManager->IsAllVisible(), false);
+    const int w = surface.right - surface.left;
+    const int h = surface.bottom - surface.top;
 
     static bool classRegistered = false;
     if (!classRegistered) {
@@ -391,14 +475,11 @@ bool DesktopOverlayWindow::Create(HINSTANCE hInst) {
     hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         WINDOW_CLASS, L"DeskTodo.Next", WS_POPUP,
-        virtualScreen.left, virtualScreen.top, w, h,
+        surface.left, surface.top, w, h,
         nullptr, nullptr, hInst, this);
     if (!hwnd) { FenceRenderer::ReleaseFactories(); return false; }
 
-    AttachToDesktopHost(virtualScreen);
-    width = w;
-    height = h;
-
+    desktopLayer.Bind(hwnd, DesktopShellService::GetNativeDesktopIconWindow());
     if (!EnsureBackbuffer(w, h)) { Destroy(); return false; }
 
     tooltipService = std::make_unique<TooltipService>();
@@ -416,6 +497,11 @@ bool DesktopOverlayWindow::Create(HINSTANCE hInst) {
 
     renderer.SetIconCache(fenceManager->GetIconCache());
 
+    // Passive raw mouse input observes native Explorer drags even while our
+    // transparent overlay is not the input target. Never consume legacy input.
+    RAWINPUTDEVICE nativeMouse{ 0x01, 0x02, RIDEV_INPUTSINK, hwnd };
+    nativeDesktopInputRegistered = RegisterRawInputDevices(
+        &nativeMouse, 1, sizeof(nativeMouse)) != FALSE;
     DragAcceptFiles(hwnd, TRUE);
     dropTarget = new (std::nothrow) DropTarget(this);
     if (dropTarget) {
@@ -428,10 +514,13 @@ bool DesktopOverlayWindow::Create(HINSTANCE hInst) {
     }
 
     Render();
-    topologyReady = backbufferHasCompleteFrame &&
+    topologyReady = !initialTopology.signature.empty() &&
+        backbufferHasCompleteFrame &&
         !forceFullRedraw &&
         completeFrameGeneration == backbufferGeneration;
-    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    PlaceInDesktopLayer();
+    SetTimer(hwnd, DESKTOP_LAYER_TIMER_ID, 150, nullptr);
     DesktopShellService::ReconcileSuppressedDesktopPaths();
     EnsureDesktopViewEventHook();
 
@@ -439,96 +528,110 @@ bool DesktopOverlayWindow::Create(HINSTANCE hInst) {
     RegisterHotKey(hwnd, 1002, MOD_CONTROL | MOD_SHIFT, VK_F5);
     RegisterHotKey(hwnd, 1003, MOD_CONTROL | MOD_SHIFT, 'N');
     RegisterHotKey(hwnd, 1004, MOD_CONTROL | MOD_SHIFT, 'L');
-    RegisterHotKey(hwnd, 1005, MOD_CONTROL | MOD_SHIFT, 'A');
+    RegisterScreenshotHotkey();
+    const bool directKey=RegisterHotKey(hwnd,1006,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'T')==TRUE;
+    SetPropW(hwnd,L"DeskTodoQuickTranslateKey",reinterpret_cast<HANDLE>(static_cast<INT_PTR>(directKey)));
     CreateTrayIcon(hInst);
+    if (!widgetHost.Restore(hwnd)) return false;
     pomodoroWidget->RestoreIfVisible();
     todoWidget->RestoreIfVisible();
-    if (desktopIconLayoutService->Anchors().empty()) {
-        // Establish the first last-known-good snapshot immediately. Waiting
-        // for the periodic timer would leave a short first-run window in which
-    // a display disconnect has no ordinary-icon anchors to restore.
-        desktopIconLayoutService->CaptureStable(
-            initialTopology, CollectLogicalMemberPaths());
-    } else {
-        RestoreDesktopIconsAfterTopology(initialTopology);
+    if (!initialTopology.signature.empty()) {
+        const auto grouped = CollectLogicalMemberPaths();
+        if (desktopIconLayoutService->Anchors().empty())
+            desktopIconLayoutService->CaptureStable(initialTopology, grouped);
+        // Only screens that actually lost desktop members need hole filling.
+        // Mapped folders, external files and disconnected origins do not count.
+        std::vector<std::wstring> affected;
+        for (const auto& fence : fenceManager->GetAllFencesRef()) {
+            if (fence.isMappedFolder) continue;
+            for (const auto& item : fence.items) {
+                const auto& path = item.fullPath;
+                const bool stored = fence.IsManaged() && !fenceManager->IsLogicalItem(fence.id, path);
+                if (!stored && !IsDesktopFilesystemPath(path)) continue;
+                POINT point{};
+                const auto origin = fenceManager->ResolveItemDesktopOrigin(
+                    fence.id, path, initialTopology, point);
+                if (stored && origin == DesktopOriginResolution::Missing) continue;
+                if (origin == DesktopOriginResolution::Offline) continue;
+                const auto* owner = origin == DesktopOriginResolution::Online
+                    ? MonitorService::FindMonitorForPoint(initialTopology, point) : nullptr;
+                for (const auto& monitor : initialTopology.monitors) {
+                    if ((owner ? &monitor == owner : monitor.primary) &&
+                        std::find(affected.begin(), affected.end(), monitor.stableId) == affected.end())
+                        affected.push_back(monitor.stableId);
+                }
+            }
+        }
+        desktopIconLayoutService->BeginTopologyRecovery(initialTopology, grouped, affected);
     }
+    if (initialTopology.signature.empty()) ScheduleDisplayTopologyRefresh();
     // Explorer can rebuild its desktop view after F5 or option changes. Batch
     // reconciliation is cheap enough to run promptly, but is suspended during
     // direct manipulation so Shell COM never stalls a fence drag.
     SetTimer(hwnd, LOGICAL_ICON_SYNC_TIMER_ID, 750, nullptr);
-    SetTimer(hwnd, CLOCK_TIMER_ID, 1000, nullptr);
     const std::wstring showEventName = AppCommand::ShowEventName();
     showRunningInstanceEvent = OpenEventW(
         SYNCHRONIZE, FALSE, showEventName.c_str());
     if (showRunningInstanceEvent) {
-        SetTimer(hwnd, SHOW_INSTANCE_TIMER_ID, 100, nullptr);
+        // The event is auto-reset. Marshal back to the overlay thread and
+        // fall back to polling only if the thread-pool wait is unavailable.
+        HANDLE registration = nullptr;
+        if (RegisterWaitForSingleObject(&registration, showRunningInstanceEvent,
+                [](PVOID context, BOOLEAN) {
+                    PostMessageW(static_cast<HWND>(context), WM_DESKTODO_ASYNC_SHOW, 0, 0);
+                }, hwnd, INFINITE, WT_EXECUTEDEFAULT)) {
+            showInstanceWait = registration;
+        } else {
+            SetTimer(hwnd, SHOW_INSTANCE_TIMER_ID, 350, nullptr);
+        }
     }
 
     return true;
 }
 
-void DesktopOverlayWindow::AttachToDesktopHost(
-    const RECT& virtualScreen) {
-    // Keep the overlay as an independent layered top-level window. Making it
-    // a child of Progman/SHELLDLL_DefView is tempting, but on current
-    // Explorer builds a full-size layered child can cover the native ListView
-    // (desktop files disappear) or be composited behind the wallpaper (the
-    // fences disappear). A non-activating top-level window stays above the
-    // desktop surface while transparent hit-testing lets Explorer receive
-    // clicks outside a fence.
-    desktopHostWindow = nullptr;
-    PositionForVirtualScreen(virtualScreen);
-}
-
-bool DesktopOverlayWindow::PositionForVirtualScreen(
-    const RECT& virtualScreen) {
-    if (!hwnd || !IsWindow(hwnd)) return false;
-    POINT origin{ virtualScreen.left, virtualScreen.top };
-    const int targetWidth =
-        virtualScreen.right - virtualScreen.left;
-    const int targetHeight =
-        virtualScreen.bottom - virtualScreen.top;
-
-    // Display reconnects generate a burst of topology messages.  Avoid
-    // repositioning an already correctly-sized overlay: SetWindowPos can
-    // force a layered top-level window through a non-client recalculation,
-    // which is visible as a one-frame flash while a fence is being moved.
-    RECT current{};
-    if (GetWindowRect(hwnd, &current) &&
-        current.left == origin.x && current.top == origin.y &&
-        current.right - current.left == targetWidth &&
-        current.bottom - current.top == targetHeight) {
-        return true;
-    }
-
-    // A changed virtual-screen origin is just as significant as a changed
-    // size: all screen-space fence coordinates map to new local DIB pixels.
-    forceFullRedraw = true;
-    backbufferHasCompleteFrame = false;
-    completeFrameGeneration = 0;
-    previousInteractiveDirtyValid = false;
-
-    return SetWindowPos(
-        hwnd,
-        HWND_TOP,
-        origin.x, origin.y, targetWidth, targetHeight,
-        SWP_NOACTIVATE | SWP_NOOWNERZORDER |
-        SWP_SHOWWINDOW) != FALSE;
+bool DesktopOverlayWindow::PlaceInDesktopLayer() {
+    if (!hwnd || !IsWindow(hwnd) || exitInProgress) return false;
+    if (explorerDrop.Active()) return true;
+    if (!desktopLayer.Bound())
+        desktopLayer.Bind(hwnd, DesktopShellService::GetNativeDesktopIconWindow());
+    return desktopLayer.Observe(hwnd, topologyReady && !displayTopologyDirty);
 }
 
 void DesktopOverlayWindow::Destroy() {
+    explorerDrop.Reset();
+    KillTimer(hwnd, NATIVE_DESKTOP_CAPTURE_TIMER_ID);
+    if (nativeDesktopInputRegistered) {
+        RAWINPUTDEVICE nativeMouse{ 0x01, 0x02, RIDEV_REMOVE, nullptr };
+        RegisterRawInputDevices(&nativeMouse, 1, sizeof(nativeMouse));
+        nativeDesktopInputRegistered = false;
+    }
+    KillTimer(hwnd, FILE_MOVE_TIMER_ID);
+    // Do not let a filesystem operation outlive the application. Normal close
+    // defers to ProcessFileMoves and keeps pumping messages until it finishes.
+    asyncFileMoves.Wait();
+    for (auto& move : pendingFileMoves) {
+        if (move.oleCompletion) move.oleCompletion->CompleteOne(false);
+    }
+    pendingFileMoves.clear();
     CancelTooltipTimer();
     KillTimer(hwnd, TOOLTIP_GUARD_TIMER_ID);
     CancelItemDrag();
     KillTimer(hwnd, CARET_TIMER_ID);
     KillTimer(hwnd, ANIM_TIMER_ID);
     KillTimer(hwnd, LOGICAL_ICON_SYNC_TIMER_ID);
+    KillTimer(hwnd, DESKTOP_LAYER_TIMER_ID);
     KillTimer(hwnd, CLOCK_TIMER_ID);
+    clockTimerActive = false;
+    KillTimer(hwnd, SURFACE_RETRY_TIMER_ID);
     KillTimer(hwnd, CAPTURE_START_TIMER_ID);
     KillTimer(hwnd, DISPLAY_TOPOLOGY_TIMER_ID);
     KillTimer(hwnd, INTERACTIVE_REDRAW_TIMER_ID);
     KillTimer(hwnd, DESKTOP_RECONCILE_TIMER_ID);
     KillTimer(hwnd, SHOW_INSTANCE_TIMER_ID);
+    if (showInstanceWait) {
+        UnregisterWaitEx(showInstanceWait, INVALID_HANDLE_VALUE);
+        showInstanceWait = nullptr;
+    }
     if (showRunningInstanceEvent) {
         CloseHandle(showRunningInstanceEvent);
         showRunningInstanceEvent = nullptr;
@@ -551,7 +654,9 @@ void DesktopOverlayWindow::Destroy() {
         UnregisterHotKey(hwnd, 1002);
         UnregisterHotKey(hwnd, 1003);
         UnregisterHotKey(hwnd, 1004);
-        UnregisterHotKey(hwnd, 1005);
+        UnregisterScreenshotHotkey();
+        UnregisterHotKey(hwnd,1006);
+        RemovePropW(hwnd,L"DeskTodoQuickTranslateKey");
     }
     if (tooltipService) tooltipService->Destroy();
     if (pomodoroWidget) {
@@ -576,8 +681,7 @@ void DesktopOverlayWindow::Destroy() {
     }
     desktopIconLayoutService.reset();
     ResetRenderResources();
-    if (memBitmap) { DeleteObject(memBitmap); memBitmap = nullptr; }
-    if (memDC) { DeleteDC(memDC); memDC = nullptr; }
+    ReleaseOverlayBuffer();
     if (hwnd) { DestroyWindow(hwnd); hwnd = nullptr; }
     FenceRenderer::ReleaseFactories();
 }
@@ -591,6 +695,8 @@ void DesktopOverlayWindow::EnsureDesktopViewEventHook() {
         return;
     }
 
+    if (watchedDesktopIconWindow && watchedDesktopIconWindow != listView)
+        desktopViewReplaced = true;
     RemoveDesktopViewEventHook();
     if (!listView || !IsWindow(listView) || !hwnd) return;
 
@@ -608,6 +714,7 @@ void DesktopOverlayWindow::EnsureDesktopViewEventHook() {
         WINEVENT_OUTOFCONTEXT);
     if (desktopViewEventHook) {
         watchedDesktopIconWindow = listView;
+        desktopLayer.Bind(hwnd, listView);
     } else {
         desktopViewEventOverlay = nullptr;
         desktopViewEventListView = nullptr;
@@ -616,6 +723,7 @@ void DesktopOverlayWindow::EnsureDesktopViewEventHook() {
 
 void DesktopOverlayWindow::RemoveDesktopViewEventHook() {
     if (desktopViewEventOverlay == hwnd) {
+        desktopEventQueued = false;
         desktopViewEventOverlay = nullptr;
         desktopViewEventListView = nullptr;
     }
@@ -627,12 +735,14 @@ void DesktopOverlayWindow::RemoveDesktopViewEventHook() {
 }
 
 void DesktopOverlayWindow::ScheduleDesktopReconcile() {
-    if (!hwnd) return;
-    KillTimer(hwnd, DESKTOP_RECONCILE_TIMER_ID);
-    SetTimer(hwnd, DESKTOP_RECONCILE_TIMER_ID, 25, nullptr);
+    if (!hwnd || desktopReconcileScheduled) return;
+    // Coalesce a burst from the first event, without postponing the deadline
+    // for every additional item that Explorer exposes.
+    desktopReconcileScheduled = SetTimer(hwnd, DESKTOP_RECONCILE_TIMER_ID, 15, nullptr) != 0;
 }
 
 void DesktopOverlayWindow::RequestRedraw() {
+    clockOnlyFrame = false;
     if (!hwnd) return;
     const bool directManipulation =
         interactionState == FenceInteractionState::MovingFence ||
@@ -660,6 +770,7 @@ void DesktopOverlayWindow::RequestRedraw() {
 
 void DesktopOverlayWindow::ExecuteCommand(const std::wstring& command) {
     if (command == AppCommand::Refresh) {
+        widgetHost.Send(hwnd, 17);
         fenceManager->RefreshAllFenceItems();
         RequestRedraw();
         return;
@@ -669,16 +780,10 @@ void DesktopOverlayWindow::ExecuteCommand(const std::wstring& command) {
         // disables the overlay and makes Explorer-to-fence drag/drop appear
         // broken until that dialog is closed.
         fenceManager->SetAllVisible(true);
+        widgetHost.Send(hwnd, 18);
         DesktopShellService::ReconcileSuppressedDesktopPaths();
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        if (desktopHostWindow &&
-            IsWindow(desktopHostWindow)) {
-            SetWindowPos(
-                hwnd, HWND_TOP, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE |
-                SWP_NOACTIVATE |
-                SWP_NOOWNERZORDER);
-        }
+        PlaceInDesktopLayer();
         RequestRedraw();
         nid.uFlags = NIF_INFO;
         wcscpy_s(
@@ -695,9 +800,7 @@ void DesktopOverlayWindow::ExecuteCommand(const std::wstring& command) {
     POINT pt{};
     GetPhysicalCursorPos(&pt);
     if (command == AppCommand::NewFence) {
-        Fence* fence = fenceManager->CreateFenceAt(pt, L"新建格子");
-        if (fence) activeFenceId = fence->id;
-        RequestRedraw();
+        widgetHost.Send(hwnd, 10);
         return;
     }
     if (command == AppCommand::NewGameFence) {
@@ -712,43 +815,39 @@ void DesktopOverlayWindow::ExecuteCommand(const std::wstring& command) {
         RequestRedraw();
         return;
     }
-    if (command == AppCommand::MapFolder || command.rfind(L"map-folder=", 0) == 0) {
-        const std::wstring folder = command.rfind(L"map-folder=", 0) == 0
-            ? command.substr(std::wstring(L"map-folder=").size())
-            : SelectFolder();
-        if (!folder.empty()) {
-            const std::wstring title = std::filesystem::path(folder).filename().wstring();
-            Fence* fence = fenceManager->CreateFenceAt(pt, title, folder, true);
-            if (fence) activeFenceId = fence->id;
-            RequestRedraw();
-        }
+    if (command == AppCommand::MapFolder) {
+        widgetHost.Send(hwnd, 16);
+        return;
+    }
+    if (command.rfind(L"map-folder=", 0) == 0) {
+        widgetHost.Map(hwnd, command.substr(11));
         return;
     }
     if (command == AppCommand::Arrange) {
+        widgetHost.Send(hwnd, 25);
         fenceManager->ArrangeAllItems();
         RequestRedraw();
         return;
     }
     if (command == AppCommand::AutoOrganize) {
-        int moved = fenceManager->AutoOrganizeDesktop();
-        std::wstring msg = L"\u5df2\u6574\u7406 " + std::to_wstring(moved) + L" \u4e2a\u6587\u4ef6\u3002";
-        MessageBoxW(hwnd, msg.c_str(), L"DeskTodo \u4e00\u952e\u6574\u7406",
-                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-        RequestRedraw();
+        OrganizeDesktop(false);
         return;
     }
     if (command == AppCommand::ToggleVisibility) {
         fenceManager->ToggleAllVisibility();
+        widgetHost.Send(hwnd, fenceManager->IsAllVisible() ? 18 : 19);
         RequestRedraw();
         return;
     }
     if (command == AppCommand::ToggleLock) {
-        fenceManager->ToggleAllLocks();
-        RequestRedraw();
+        const auto& tools = fenceManager->GetAllFencesRef();
+        const bool unlocked = std::any_of(tools.begin(), tools.end(),
+            [](const Fence& f) { return !f.locked; });
+        widgetHost.Send(hwnd, unlocked ? 21 : 20);
         return;
     }
     if (command == AppCommand::Settings) {
-        ShowSettingsDialog();
+        widgetHost.Send(hwnd, 12);
         return;
     }
     if (command == AppCommand::Screenshot) {
@@ -769,7 +868,7 @@ void DesktopOverlayWindow::ExecuteCommand(const std::wstring& command) {
     }
     if (command.rfind(L"backup-layout=", 0) == 0) {
         const std::wstring path = command.substr(std::wstring(L"backup-layout=").size());
-        if (!path.empty()) fenceManager->BackupLayout(path);
+        widgetHost.Layout(hwnd, path, false, *fenceManager);
         return;
     }
     if (command == AppCommand::RestoreLayout) {
@@ -778,12 +877,12 @@ void DesktopOverlayWindow::ExecuteCommand(const std::wstring& command) {
     }
     if (command.rfind(L"restore-layout=", 0) == 0) {
         const std::wstring path = command.substr(std::wstring(L"restore-layout=").size());
-        if (!path.empty()) fenceManager->RestoreLayout(path);
+        widgetHost.Layout(hwnd, path, true, *fenceManager);
         RequestRedraw();
         return;
     }
     if (command == AppCommand::OpenStorage) {
-        FileService::ShellOpenFile(GetFenceRootPath());
+        widgetHost.Send(hwnd, 23);
         return;
     }
     if (command == AppCommand::Version) {
@@ -797,29 +896,6 @@ void DesktopOverlayWindow::ExecuteCommand(const std::wstring& command) {
     }
 }
 
-std::wstring DesktopOverlayWindow::SelectFolder() {
-    IFileOpenDialog* dialog = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&dialog)))) return L"";
-    DWORD options = 0;
-    dialog->GetOptions(&options);
-    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dialog->SetTitle(L"选择要映射到格子的文件夹");
-    std::wstring result;
-    if (SUCCEEDED(dialog->Show(hwnd))) {
-        IShellItem* item = nullptr;
-        if (SUCCEEDED(dialog->GetResult(&item)) && item) {
-            PWSTR path = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                result = path;
-                CoTaskMemFree(path);
-            }
-            item->Release();
-        }
-    }
-    dialog->Release();
-    return result;
-}
 
 // Title-bar button hit test.
 FenceTitleControl DesktopOverlayWindow::HitTestTitleControl(const Fence& fence, POINT pt) const {
@@ -850,6 +926,8 @@ ResizeEdge DesktopOverlayWindow::HitTestResizeEdge(const Fence& fence, POINT pt)
     // title-bar movement path, but never expose resize handles.
     if (fence.locked || fence.kind == FenceKind::Game) return ResizeEdge::None;
     if (!PtInRect(&fence.rect, pt)) return ResizeEdge::None;
+    const RECT handle = FenceDragHandleBounds(fence);
+    if (PtInRect(&handle, pt)) return ResizeEdge::None;
 
     const RECT& r = fence.rect;
     const int edgeHot = GridLayoutService::RESIZE_EDGE_HOT;
@@ -877,18 +955,67 @@ ResizeEdge DesktopOverlayWindow::HitTestResizeEdge(const Fence& fence, POINT pt)
     return edge;
 }
 
-void DesktopOverlayWindow::ShowFenceMenu(const std::wstring& fenceId, POINT pt) {
+void DesktopOverlayWindow::OrganizeDesktop(bool preview) {
+    widgetHost.Send(hwnd, preview ? 11 : 29);
+}
+
+bool DesktopOverlayWindow::CanOrganize() const {
+    return pendingFileMoves.empty() && !displayTopologyDirty && !displayTopologyRefreshPending &&
+        interactionState == FenceInteractionState::None && IsWindowEnabled(hwnd);
+}
+
+void DesktopOverlayWindow::UndoOrganization() {
+    widgetHost.Send(hwnd, 22);
+}
+
+void DesktopOverlayWindow::ShowFenceMenu(std::wstring fenceId, POINT pt) {
     Fence* fence = fenceManager->GetFenceById(fenceId);
     if (!fence) return;
     const bool mappedFolder = fence->isMappedFolder;
     const bool gameFence = fence->kind == FenceKind::Game;
     const std::wstring folderPath = fence->folderPath;
     const std::vector<std::wstring> logicalMembers = fence->memberPaths;
-    const bool hasLogicalMembers = !mappedFolder && !logicalMembers.empty();
+    const bool hasLogicalMembers = !fence->UsesDirectory() && !logicalMembers.empty();
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING | (mappedFolder ? MF_GRAYED : 0), 2101, L"\u91cd\u547d\u540d\u683c\u5b50");
     AppendMenuW(menu, MF_STRING, 2102, fence->collapsed ? L"展开格子" : L"折叠格子");
     AppendMenuW(menu, MF_STRING, 2103, fence->locked ? L"解锁格子" : L"锁定格子");
+    HMENU snapMenu = CreatePopupMenu();
+    const wchar_t* modes[] = { L"留白吸附（5 个逻辑像素）", L"紧贴吸附", L"经典吸附（含中心线）", L"自由拖动" };
+    for (int i = 0; i < static_cast<int>(std::size(modes)); ++i)
+        AppendMenuW(snapMenu, MF_STRING, 2120 + i, modes[i]);
+    CheckMenuRadioItem(snapMenu, 2120, 2123, 2120 + static_cast<int>(fence->snapMode), MF_BYCOMMAND);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(snapMenu), L"拖动与吸附");
+    constexpr float opacities[] = {0.35f, 0.56f, 0.75f};
+    if (fence->kind == FenceKind::Standard) {
+        HMENU appearance = CreatePopupMenu();
+        const wchar_t* labels[] = {L"轻透 · 35%", L"标准 · 56%", L"浓郁 · 75%"};
+        for (int i = 0; i < static_cast<int>(std::size(labels)); ++i) {
+            AppendMenuW(appearance, MF_STRING, 2130 + i, labels[i]);
+            if (fence->opacity == opacities[i])
+                CheckMenuRadioItem(appearance, 2130, 2132, 2130 + i, MF_BYCOMMAND);
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(appearance), L"背景不透明度");
+        if (!mappedFolder) {
+            HMENU routing = CreatePopupMenu();
+            AppendMenuW(routing, MF_STRING, 2140, L"不按类型收纳");
+            UINT checked = 2140;
+            for (UINT i = 0; i < std::size(DesktopOrganizeCategories); ++i) {
+                AppendMenuW(routing, MF_STRING, 2141 + i, DesktopOrganizeCategories[i]);
+                if (fence->organizeCategory == DesktopOrganizeCategories[i]) checked = 2141 + i;
+            }
+            AppendMenuW(routing, MF_SEPARATOR, 0, nullptr);
+            for (UINT i = 0; i < std::size(DesktopOrganization::Subtypes); ++i) {
+                AppendMenuW(routing, MF_STRING, 2150 + i, DesktopOrganization::Subtypes[i]);
+                if (fence->organizeCategory == DesktopOrganization::Subtypes[i]) checked = 2150 + i;
+            }
+            CheckMenuRadioItem(routing, 2140, 2156, checked, MF_BYCOMMAND);
+            AppendMenuW(routing, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(routing, MF_STRING | (fence->organizeExtensions.empty() ? 0 : MF_CHECKED),
+                2160, L"按扩展名收纳…");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(routing), L"一键整理时接收");
+        }
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (!gameFence) {
         AppendMenuW(menu, MF_STRING, 2104, fence->viewMode == FenceViewMode::List ? L"\u5207\u6362\u4e3a\u56fe\u6807\u663e\u793a" : L"\u5207\u6362\u4e3a\u5217\u8868\u663e\u793a");
@@ -903,6 +1030,9 @@ void DesktopOverlayWindow::ShowFenceMenu(const std::wstring& fenceId, POINT pt) 
             : L"\u6253\u5f00\u683c\u5b50\u6587\u4ef6\u5939"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2109, L"新建格子");
+    AppendMenuW(menu, MF_STRING, 2115, L"新建独立目录映射…");
+    if (hasLogicalMembers && !fence->IsManaged() && fence->kind == FenceKind::Standard && !fence->locked)
+        AppendMenuW(menu, MF_STRING, 2116, L"将桌面成员移入新实体格子…");
     AppendMenuW(menu, MF_STRING, 2110, L"\u65b0\u5efa\u6587\u4ef6\u5939\u6620\u5c04");
     AppendMenuW(menu, MF_STRING, 2114, L"\u65b0\u5efa\u6e38\u620f\u5bb9\u5668");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -913,10 +1043,35 @@ void DesktopOverlayWindow::ShowFenceMenu(const std::wstring& fenceId, POINT pt) 
     const UINT selected = TrackForegroundPopupMenu(
         hwnd, menu, TPM_RIGHTBUTTON, pt);
     DestroyMenu(menu);
+    PlaceInDesktopLayer();
     // A display event can arrive while TrackPopupMenu runs its nested message
     // loop. Do not execute a stale placement-changing command after that event.
     if (displayTopologyDirty) return;
+    if (selected == 2160) {
+        OrganizationDialog::EditExtensions(hwnd, *fenceManager, fenceId);
+        return;
+    }
+    if ((selected >= 2140 && selected <= 2140 + std::size(DesktopOrganizeCategories)) ||
+        (selected >= 2150 && selected < 2150 + std::size(DesktopOrganization::Subtypes))) {
+        const auto* category = selected >= 2150 ? DesktopOrganization::Subtypes[selected - 2150] :
+            selected == 2140 ? L"" : DesktopOrganizeCategories[selected - 2141];
+        if (!fenceManager->SetOrganizeCategory(fenceId, category))
+            MessageBoxW(hwnd, L"无法保存收纳规则。", L"桌面整理", MB_ICONERROR);
+        return;
+    }
     switch (selected) {
+    case 2120: case 2121: case 2122: case 2123:
+        if (auto* current = fenceManager->GetFenceById(fenceId)) {
+            current->snapMode = static_cast<FenceSnapMode>(selected - 2120);
+            fenceManager->SaveConfig();
+        }
+        break;
+    case 2130: case 2131: case 2132:
+        if (auto* current = fenceManager->GetFenceById(fenceId)) {
+            current->opacity = opacities[selected - 2130];
+            fenceManager->SaveConfig();
+        }
+        break;
     case 2101: if (!mappedFolder) EnterTextInputMode(TextInputMode::Rename, fenceId); break;
     case 2102: fenceManager->ToggleFenceCollapsed(fenceId); break;
     case 2103:
@@ -958,6 +1113,8 @@ void DesktopOverlayWindow::ShowFenceMenu(const std::wstring& fenceId, POINT pt) 
     case 2112: BackupLayout(); break;
     case 2113: RestoreLayout(); break;
     case 2114: ExecuteCommand(AppCommand::NewGameFence); break;
+    case 2115:
+    case 2116: ExecuteCommand(AppCommand::MapFolder); break;
     default: break;
     }
     RequestRedraw();
@@ -966,25 +1123,28 @@ void DesktopOverlayWindow::ShowFenceMenu(const std::wstring& fenceId, POINT pt) 
 void DesktopOverlayWindow::BackupLayout() {
     const std::wstring path = LayoutBackupDialog::SelectSavePath(hwnd);
     if (path.empty()) return;
-    const bool ok = fenceManager && fenceManager->BackupLayout(path);
-    MessageBoxW(hwnd, ok ? L"\u5f53\u524d\u684c\u9762\u5e03\u5c40\u5df2\u5907\u4efd\u3002" : L"\u5e03\u5c40\u5907\u4efd\u5931\u8d25\u3002",
-                L"DeskTodo", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR) | MB_TOPMOST);
+    widgetHost.Layout(hwnd, path, false, *fenceManager);
 }
 
 void DesktopOverlayWindow::RestoreLayout() {
+    if (!pendingFileMoves.empty()) {
+        MessageBoxW(hwnd, L"文件移动完成后即可还原布局。", L"DeskTodo", MB_OK);
+        return;
+    }
     const std::wstring path = LayoutBackupDialog::SelectOpenPath(hwnd);
     if (path.empty()) return;
-    const int answer = MessageBoxW(hwnd, L"确定使用最近一次备份覆盖当前布局吗？",
+    const int answer = MessageBoxW(hwnd, L"还原所选备份中的桌面图标、时钟、游戏和格子位置？文件格子界面会重新加载，文件不会移动。",
         L"还原桌面布局", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST);
     if (answer != IDYES) return;
-    const bool ok = fenceManager && fenceManager->RestoreLayout(path);
-    MessageBoxW(hwnd, ok ? L"\u684c\u9762\u5e03\u5c40\u5df2\u8fd8\u539f\u3002" : L"\u6ca1\u6709\u53ef\u7528\u5907\u4efd\uff0c\u6216\u5907\u4efd\u6587\u4ef6\u65e0\u6548\u3002",
-                L"DeskTodo", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR) | MB_TOPMOST);
-    RequestRedraw();
+    widgetHost.Layout(hwnd, path, true, *fenceManager);
 }
 
 bool DesktopOverlayWindow::RequestExit() {
     if (exitInProgress) return true;
+    if (!pendingFileMoves.empty() || fileMoveCompletionActive) {
+        exitAfterFileMoves = true;
+        return false;
+    }
     exitInProgress = true;
     if (!ReleaseAllManagedFilesToDesktop()) {
         exitInProgress = false;
@@ -995,197 +1155,66 @@ bool DesktopOverlayWindow::RequestExit() {
         RequestRedraw();
         return false;
     }
+    desktopItemsReleased = true;
     DestroyWindow(hwnd);
     hwnd = nullptr;
     return true;
 }
 
-void DesktopOverlayWindow::StartScreenshotCaptureSoon() {
+void DesktopOverlayWindow::StartScreenshotCaptureSoon(bool directTranslation, bool fromTray) {
     if (!hwnd || !screenshotTool) return;
+    directTranslationCapture=directTranslation;
     // Starting on the next composition frame prevents the destroyed settings
     // button from being copied into the screen bitmap. An arrow is forced now
     // so the user never sees the previous button's busy cursor while waiting.
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     KillTimer(hwnd, CAPTURE_START_TIMER_ID);
-    SetTimer(hwnd, CAPTURE_START_TIMER_ID, 80, nullptr);
+    // The selected menu row has its own fade, independent of menu opening.
+    // Allow the notification overflow flyout to dismiss before sampling DWM.
+    SetTimer(hwnd, CAPTURE_START_TIMER_ID, fromTray ? 480 : 80, nullptr);
+}
+
+bool DesktopOverlayWindow::RegisterScreenshotHotkey() {
+    if (!hwnd) return false;
+    const ScreenshotHotkeyConfig config = LoadScreenshotHotkeyConfig();
+    screenshotHotkeyModifiers = ScreenshotHotkeyModifiers(config);
+    screenshotHotkeyVirtualKey = config.virtualKey;
+    screenshotHotkeyRegistered = screenshotHotkeyVirtualKey != 0 &&
+        RegisterHotKey(hwnd, 1005, screenshotHotkeyModifiers, screenshotHotkeyVirtualKey) == TRUE;
+    return screenshotHotkeyRegistered;
+}
+
+void DesktopOverlayWindow::UnregisterScreenshotHotkey() {
+    if (hwnd && screenshotHotkeyRegistered) UnregisterHotKey(hwnd, 1005);
+    screenshotHotkeyRegistered = false;
+}
+
+bool DesktopOverlayWindow::ReloadScreenshotHotkey() {
+    UnregisterScreenshotHotkey();
+    return RegisterScreenshotHotkey();
 }
 
 bool DesktopOverlayWindow::ReleaseAllManagedFilesToDesktop() {
-    if (!fenceManager) return true;
-    if (displayTopologyDirty) return false;
-    const std::wstring desktop = GetUserDesktopPath();
-    if (desktop.empty()) return false;
-
-    // Refresh every fence before taking the operation snapshot. Resolve all
-    // saved desktop origins against one stable topology before moving even the
-    // first file, so an offline secondary monitor cannot cause a partial exit.
-    const auto fenceIdsSnapshot = fenceManager->GetAllFences();
-    for (const auto& fence : fenceIdsSnapshot) {
-        if (!fence.isMappedFolder) {
-            fenceManager->RefreshFenceItems(fence.id);
-        }
-    }
-    const auto fencesSnapshot = fenceManager->GetAllFences();
-    const auto topology = MonitorService::CaptureTopology();
-    const auto fenceMonitorIsOnline = [&](const Fence& fence) {
-        return fence.monitorPlacement.valid
-            ? MonitorService::FindMonitorById(
-                  topology, fence.monitorPlacement.monitorId) != nullptr
-            : fence.monitorOnline;
-    };
-    for (const auto& fence : fencesSnapshot) {
-        if (fence.isMappedFolder) continue;
-        for (const auto& item : fence.items) {
-            std::error_code existsError;
-            if (item.fullPath.empty() ||
-                !std::filesystem::exists(item.fullPath, existsError) ||
-                existsError) {
-                continue;
-            }
-            POINT targetPoint{};
-            const auto originResolution =
-                fenceManager->ResolveItemDesktopOrigin(
-                    fence.id, item.fullPath, topology, targetPoint);
-            const bool logicalItem =
-                fenceManager->IsLogicalItem(fence.id, item.fullPath);
-            if ((!logicalItem &&
-                 originResolution == DesktopOriginResolution::Offline) ||
-                (!logicalItem &&
-                 originResolution == DesktopOriginResolution::Missing &&
-                 !fenceMonitorIsOnline(fence))) {
-                return false;
-            }
-        }
-    }
-
-    struct MovedItemRollback {
-        std::wstring movedPath;
-        std::wstring originalDirectory;
-    };
-    std::vector<MovedItemRollback> rollbackItems;
-    auto preserveFences = [&]() -> bool {
-        bool rollbackSucceeded = true;
-        for (auto item = rollbackItems.rbegin(); item != rollbackItems.rend(); ++item) {
-            if (item->movedPath.empty() || item->originalDirectory.empty()) continue;
-            std::error_code existsError;
-            if (!std::filesystem::exists(item->movedPath, existsError) ||
-                existsError) {
-                const std::wstring originalPath =
-                    (std::filesystem::path(item->originalDirectory) /
-                     std::filesystem::path(item->movedPath).filename()).wstring();
-                std::error_code originalExistsError;
-                if (!std::filesystem::exists(
-                        originalPath, originalExistsError) ||
-                    originalExistsError) {
-                    rollbackSucceeded = false;
-                }
-                continue;
-            }
-            std::wstring rolledBackPath;
-            if (!MovePathWithConflictPrompt(
-                    item->movedPath, item->originalDirectory,
-                    &rolledBackPath, false)) {
-                rollbackSucceeded = false;
-            }
-        }
-        for (const auto& fence : fenceManager->GetAllFences()) {
-            if (fence.isMappedFolder) continue;
-            fenceManager->RefreshFenceItems(fence.id);
-            fenceManager->SyncLogicalDesktopPositions(fence.id);
-        }
-        DesktopShellService::RefreshDesktop();
-        return rollbackSucceeded;
-    };
-    auto abortRelease = [&]() -> bool {
-        if (!preserveFences()) {
-            MessageBoxW(
-                hwnd,
-                L"退出已取消，但部分文件未能退回格子存储目录。"
-                L"格子配置已保留，请检查桌面与格子中的文件后重试。",
-                L"DeskTodo",
-                MB_OK | MB_ICONWARNING | MB_TOPMOST);
-        }
-        return false;
-    };
-
-    bool movedAny = false;
-    for (const auto& fenceSnapshot : fencesSnapshot) {
-        if (fenceSnapshot.isMappedFolder) continue;
-
-        Fence* fence = fenceManager->GetFenceById(fenceSnapshot.id);
-        if (!fence) continue;
-        if (!fenceManager->RestoreLogicalDesktopItems(fence->id, true)) {
-            return abortRelease();
-        }
-
-        const auto itemsSnapshot = fence->items;
-        for (const auto& item : itemsSnapshot) {
-            std::error_code existsError;
-            if (item.fullPath.empty() ||
-                !std::filesystem::exists(item.fullPath, existsError) ||
-                existsError) {
-                continue;
-            }
-            if (fenceManager->IsLogicalItem(fence->id, item.fullPath)) {
-                movedAny = true;
-                continue;
-            }
-
-            POINT targetPoint{};
-            const auto originResolution = fenceManager->ResolveItemDesktopOrigin(
-                fence->id, item.fullPath, topology, targetPoint);
-            if (originResolution == DesktopOriginResolution::Offline ||
-                (originResolution == DesktopOriginResolution::Missing &&
-                 !fenceMonitorIsOnline(*fence))) {
-                return abortRelease();
-            }
-            if (originResolution == DesktopOriginResolution::Missing) {
-                targetPoint = DesktopShellService::SnapPointToDesktopGrid(
-                    { item.iconRect.left, item.iconRect.top });
-            }
-
-            std::wstring movedPath;
-            if (displayTopologyDirty) return abortRelease();
-            if (!MovePathWithConflictPrompt(item.fullPath, desktop, &movedPath)) {
-                return abortRelease();
-            }
-            if (movedPath.empty()) {
-                return abortRelease();
-            }
-
-            rollbackItems.push_back({
-                movedPath,
-                std::filesystem::path(item.fullPath).parent_path().wstring()
-            });
-            if (displayTopologyDirty) return abortRelease();
-            const bool positioned =
-                originResolution == DesktopOriginResolution::Online
-                ? DesktopShellService::RestorePathToDesktopPosition(
-                    movedPath, targetPoint)
-                : DesktopShellService::PositionPathOnDesktop(
-                    movedPath, targetPoint);
-            if (!positioned) {
-                return abortRelease();
-            }
-            if (displayTopologyDirty) return abortRelease();
-            movedAny = true;
-        }
-    }
-
-    if (displayTopologyDirty) return abortRelease();
-    if (movedAny) {
-        DesktopShellService::RefreshDesktop();
-    }
-    return true;
+    // Only remaining references (games, protected or unavailable entries)
+    // participate in Explorer suppression. Never unpack real folders on exit.
+    return !fenceManager || fenceManager->ReleaseFenceItemsToDesktop();
 }
 
 void DesktopOverlayWindow::DissolveFence(const std::wstring& fenceId) {
+    for (const auto& move : pendingFileMoves) {
+        if (move.sourceFenceId == fenceId || move.targetFenceId == fenceId) {
+            MessageBoxW(hwnd, L"文件移动完成后即可解除此格子。", L"DeskTodo", MB_OK);
+            return;
+        }
+    }
     Fence* source = fenceManager ? fenceManager->GetFenceById(fenceId) : nullptr;
     if (!source) return;
     Fence snapshot = *source;
     const wchar_t* question = snapshot.isMappedFolder
         ? L"\u786e\u5b9a\u89e3\u9664\u8fd9\u4e2a\u6587\u4ef6\u5939\u6620\u5c04\u5417\uff1f\u539f\u6587\u4ef6\u5939\u53ca\u5185\u5bb9\u4e0d\u4f1a\u88ab\u79fb\u52a8\u3002"
         : L"\u786e\u5b9a\u89e3\u6563\u8fd9\u4e2a\u683c\u5b50\u5417\uff1f\u684c\u9762\u6765\u6e90\u9879\u76ee\u5c06\u6062\u590d\u663e\u793a\uff0c\u5176\u4ed6\u8def\u5f84\u6587\u4ef6\u4fdd\u6301\u539f\u4f4d\u3002";
+    if (snapshot.IsManaged())
+        question = L"将实体格子内的文件移回桌面并解散格子？外部引用保持原位。";
     if (MessageBoxW(hwnd, question, L"解散格子",
                     MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) != IDYES) return;
 
@@ -1417,9 +1446,7 @@ bool DesktopOverlayWindow::EnsureBackbuffer(int w, int h) {
     // The D2D DC target is bound to the old DIB/DC. Release all D2D
     // resources before replacing either GDI object.
     ResetRenderResources();
-    if (memBitmap) { DeleteObject(memBitmap); memBitmap = nullptr; }
-    bitmapBits = nullptr;
-    if (memDC) { DeleteDC(memDC); memDC = nullptr; }
+    ReleaseOverlayBuffer();
 
     // The old DIB and its Direct2D target no longer describe the same
     // virtual desktop after a resize/reconnect. Any previous dirty rectangle
@@ -1429,8 +1456,14 @@ bool DesktopOverlayWindow::EnsureBackbuffer(int w, int h) {
     completeFrameGeneration = 0;
     previousInteractiveDirtyValid = false;
 
+    if (w <= 0 || h <= 0) return false;
     HDC screenDC = GetDC(nullptr);
+    if (!screenDC) return false;
     memDC = CreateCompatibleDC(screenDC);
+    if (!memDC) {
+        ReleaseDC(nullptr, screenDC);
+        return false;
+    }
 
     BITMAPV5HEADER bi = {};
     bi.bV5Size = sizeof(BITMAPV5HEADER);
@@ -1446,18 +1479,23 @@ bool DesktopOverlayWindow::EnsureBackbuffer(int w, int h) {
 
     memBitmap = CreateDIBSection(screenDC, (BITMAPINFO*)&bi, DIB_RGB_COLORS,
                                  &bitmapBits, nullptr, 0);
-    if (!memBitmap) {
-        ReleaseDC(nullptr, screenDC);
+    ReleaseDC(nullptr, screenDC);
+    if (!memBitmap || !bitmapBits || !SelectObject(memDC, memBitmap)) {
+        ReleaseOverlayBuffer();
         return false;
     }
-
-    SelectObject(memDC, memBitmap);
-    ReleaseDC(nullptr, screenDC);
 
     width = w;
     height = h;
     ++backbufferGeneration;
     return true;
+}
+
+void DesktopOverlayWindow::ReleaseOverlayBuffer() {
+    // A bitmap selected into a live DC cannot be reliably deleted.
+    if (memDC) { DeleteDC(memDC); memDC = nullptr; }
+    if (memBitmap) { DeleteObject(memBitmap); memBitmap = nullptr; }
+    bitmapBits = nullptr;
 }
 
 void DesktopOverlayWindow::ResetRenderResources() {
@@ -1500,25 +1538,65 @@ void DesktopOverlayWindow::ClearBackbufferRect(
 
 void DesktopOverlayWindow::Render() {
     if (!hwnd) return;
+    // DWM retains our transparent upload. With only WinUI widgets there is
+    // no reason to keep a virtual-desktop-sized CPU and D2D surface resident.
+    const auto& fences = fenceManager->GetAllFencesRef();
+    // Creation, visibility changes and topology recovery all request a frame.
+    // No clock wakeups are needed with only WinUI widgets or offline clocks.
+    if (!clockOnlyFrame && interactionState == FenceInteractionState::None) {
+        const bool needClock = fenceManager->IsAllVisible() &&
+            std::any_of(fences.begin(), fences.end(), [](const Fence& fence) {
+                return fence.kind == FenceKind::Clock && fence.monitorOnline;
+            });
+        if (needClock && !clockTimerActive)
+            clockTimerActive = SetTimer(hwnd, CLOCK_TIMER_ID, 1000, nullptr) != 0;
+        else if (!needClock && clockTimerActive) {
+            KillTimer(hwnd, CLOCK_TIMER_ID);
+            clockTimerActive = false;
+        }
+    }
+    const bool empty = fences.empty() &&
+        interactionState == FenceInteractionState::None && !dragContext.active;
+    if (!memBitmap && empty && backbufferHasCompleteFrame && !forceFullRedraw &&
+        !topologyFramePending && !displayTopologyDirty) return;
+    const bool manipulating = interactionState == FenceInteractionState::MovingFence ||
+        interactionState == FenceInteractionState::ResizingFence ||
+        interactionState == FenceInteractionState::DraggingItem;
+    const RECT desktop = displayTopologySnapshot.signature.empty()
+        ? MonitorService::GetVirtualScreen() : displayTopologySnapshot.virtualScreen;
+    const RECT wr = OverlayBounds(desktop, fences, fenceManager->IsAllVisible(), manipulating);
+    RECT current{};
+    const bool reposition = !GetWindowRect(hwnd, &current) || !EqualRect(&current, &wr);
+    if (reposition) {
+        // Even an origin-only move invalidates every local dirty rectangle.
+        forceFullRedraw = true;
+        backbufferHasCompleteFrame = false;
+        completeFrameGeneration = 0;
+        previousInteractiveDirtyValid = false;
+    }
+    if (!EnsureBackbuffer(wr.right - wr.left, wr.bottom - wr.top)) {
+        SetTimer(hwnd, SURFACE_RETRY_TIMER_ID, 500, nullptr);
+        return;
+    }
+    const bool clockTick = clockOnlyFrame;
+    clockOnlyFrame = false;
 
     if (!renderer.CreateRenderTarget(memDC, width, height)) {
+        ResetRenderResources();
         forceFullRedraw = true;
         backbufferHasCompleteFrame = false;
         previousInteractiveDirtyValid = false;
+        SetTimer(hwnd, SURFACE_RETRY_TIMER_ID, 500, nullptr);
         return;
     }
 
-    RECT wr;
-    GetWindowRect(hwnd, &wr);
     POINT windowOrigin = { wr.left, wr.top };
 
     bool isMoving = (interactionState == FenceInteractionState::MovingFence);
     bool isDragging = (interactionState == FenceInteractionState::DraggingItem);
-    bool hasLiftedItem = isDragging || interactionState == FenceInteractionState::PressedItem;
-
-    // Rendering is read-only. Avoid a deep copy of every path, item and icon
-    // rectangle on each mouse move.
-    const auto& fences = fenceManager->GetAllFencesRef();
+    // A press is still a selection until it crosses the drag threshold.
+    // Keep the source visible until the ghost is actually being drawn.
+    bool hasLiftedItem = isDragging;
 
     const auto unionRect = [](RECT first, const RECT& second) {
         if (first.right <= first.left ||
@@ -1581,13 +1659,22 @@ void DesktopOverlayWindow::Render() {
     }
 
     RECT dirtyScreenRect = currentInteractiveRect;
+    bool clockFrame = false;
+    if (clockTick && !interactiveFrame && !previousInteractiveDirtyValid &&
+        interactionState == FenceInteractionState::None && fenceManager->IsAllVisible()) {
+        for (const auto& fence : fences) {
+            if (fence.kind != FenceKind::Clock || !fence.monitorOnline) continue;
+            dirtyScreenRect = unionRect(dirtyScreenRect, fence.rect);
+            clockFrame = true;
+        }
+    }
     const bool completeFrameReady =
         backbufferHasCompleteFrame &&
         !forceFullRedraw &&
         completeFrameGeneration == backbufferGeneration &&
         !displayTopologyDirty;
     bool useDirtyRender = completeFrameReady &&
-        (interactiveFrame || previousInteractiveDirtyValid);
+        (interactiveFrame || previousInteractiveDirtyValid || clockFrame);
     if (previousInteractiveDirtyValid) {
         dirtyScreenRect = unionRect(
             dirtyScreenRect,
@@ -1625,6 +1712,10 @@ void DesktopOverlayWindow::Render() {
     if (fenceManager->IsAllVisible()) {
         for (size_t i = 0; i < fences.size(); ++i) {
             if (!fences[i].monitorOnline) continue;
+            if (clockFrame && useDirtyRender) {
+                RECT overlap{};
+                if (!IntersectRect(&overlap, &dirtyScreenRect, &fences[i].rect)) continue;
+            }
             bool isHovered = (fences[i].id == hoverFenceId);
             bool isActive = (fences[i].id == activeFenceId);
             bool thisMoving = (isMoving && fences[i].id == moveContext.fenceId);
@@ -1632,6 +1723,13 @@ void DesktopOverlayWindow::Render() {
                                    && fences[i].id == dragContext.sourceFenceId);
             renderer.DrawFence(fences[i], isActive, isHovered || thisMoving, thisMoving,
                                thisDragSource, dragContext.sourceItemIndex, windowOrigin);
+            if (isDragging && dragContext.currentTarget.type == DropTargetType::Fence &&
+                fences[i].id == dragContext.currentTarget.fenceId)
+                renderer.DrawInsertionMarker(fences[i], dragContext.currentMouse, windowOrigin);
+            if (!externalDropFenceId.empty() && fences[i].id == externalDropFenceId) {
+                renderer.DrawDropTargetHighlight(fences[i], windowOrigin);
+                renderer.DrawInsertionMarker(fences[i], externalDropPoint, windowOrigin);
+            }
         }
     }
 
@@ -1645,7 +1743,7 @@ void DesktopOverlayWindow::Render() {
         }
     }
 
-    if (isMoving && !currentSnapLines.empty()) {
+    if ((isMoving || interactionState == FenceInteractionState::ResizingFence) && !currentSnapLines.empty()) {
         snapRenderer.DrawSnapLines(renderer.GetRenderTarget(), currentSnapLines, windowOrigin);
     }
 
@@ -1690,14 +1788,14 @@ void DesktopOverlayWindow::Render() {
         // frame and retry with a complete redraw instead.
         ResetRenderResources();
         invalidateIncompleteFrame();
-        InvalidateRect(hwnd, nullptr, FALSE);
+        SetTimer(hwnd, SURFACE_RETRY_TIMER_ID, 100, nullptr);
         return;
     }
 
     HDC screenDC = GetDC(nullptr);
     if (!screenDC) {
         invalidateIncompleteFrame();
-        InvalidateRect(hwnd, nullptr, FALSE);
+        SetTimer(hwnd, SURFACE_RETRY_TIMER_ID, 100, nullptr);
         return;
     }
 
@@ -1726,14 +1824,18 @@ void DesktopOverlayWindow::Render() {
         // A full frame is the only safe fallback after a buffer/target
         // invalidation. Never upload a partially rendered bitmap as a full
         // layered-window update.
+        // Publish position, size and pixels atomically. Moving this popup
+        // between monitors can synchronously send WM_DPICHANGED.
+        changingSurfaceBounds = reposition;
         uploaded = UpdateLayeredWindow(
             hwnd, screenDC, &winPos, &winSize,
             memDC, &ptSrc, 0, &blend, ULW_ALPHA) != FALSE;
+        changingSurfaceBounds = false;
     }
     ReleaseDC(nullptr, screenDC);
     if (!uploaded) {
         invalidateIncompleteFrame();
-        InvalidateRect(hwnd, nullptr, FALSE);
+        SetTimer(hwnd, SURFACE_RETRY_TIMER_ID, 100, nullptr);
         return;
     }
 
@@ -1765,6 +1867,10 @@ void DesktopOverlayWindow::Render() {
         previousInteractiveDirtyValid = false;
     }
     lastRenderTick = GetTickCount64();
+    if (empty && !interactiveFrame && !useDirtyRender && !HasActiveAnimation()) {
+        ResetRenderResources();
+        ReleaseOverlayBuffer();
+    }
 
     // 动画期间持续重绘
     if (HasActiveAnimation()) {
@@ -1779,7 +1885,8 @@ bool DesktopOverlayWindow::CreateTrayIcon(HINSTANCE hInst) {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
-    nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    nid.hIcon = LoadIconW(hInst, L"IDI_DESKTODO_ICON");
+    if (!nid.hIcon) nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     wcscpy_s(nid.szTip, L"DeskTodo.Next");
     return Shell_NotifyIconW(NIM_ADD, &nid) == TRUE;
 }
@@ -1789,35 +1896,7 @@ void DesktopOverlayWindow::DestroyTrayIcon() {
 }
 
 void DesktopOverlayWindow::ShowTrayMenu() {
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, 3001, L"\u5237\u65b0\u683c\u5b50");
-    AppendMenuW(menu, MF_STRING, 3002, L"\u65b0\u5efa\u683c\u5b50");
-    AppendMenuW(menu, MF_STRING, 3013, L"\u65b0\u5efa\u6e38\u620f\u5bb9\u5668");
-    AppendMenuW(menu, MF_STRING, 3003, L"\u4e00\u952e\u6574\u7406\u684c\u9762");
-    AppendMenuW(menu, MF_STRING, 3004, fenceManager->IsAllVisible() ? L"\u9690\u85cf\u6240\u6709\u683c\u5b50" : L"\u663e\u793a\u6240\u6709\u683c\u5b50");
-    AppendMenuW(menu, MF_STRING, 3005, L"\u9501\u5b9a/\u89e3\u9501\u5168\u90e8\u683c\u5b50");
-    AppendMenuW(menu, MF_STRING, 3006, L"\u8bbe\u7f6e");
-    AppendMenuW(menu, MF_STRING, 3010, L"\u622a\u56fe");
-    AppendMenuW(menu, MF_STRING, 3012, L"\u6587\u4ef6\u4f20\u9001");
-    AppendMenuW(menu, MF_STRING, 3008, L"\u5907\u4efd\u684c\u9762\u5e03\u5c40");
-    AppendMenuW(menu, MF_STRING, 3009, L"\u8fd8\u539f\u684c\u9762\u5e03\u5c40");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    const bool bhRunning = blackHoleBackground && blackHoleBackground->IsRunning();
-    AppendMenuW(menu, MF_STRING, 3011,
-        bhRunning ? L"\u5173\u95ed\u9ed1\u6d1e\u52a8\u6001\u80cc\u666f" : L"\u5f00\u542f\u9ed1\u6d1e\u52a8\u6001\u80cc\u666f");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 3007, L"\u9000\u51fa DeskTodo");
-
-    POINT pt;
-    GetPhysicalCursorPos(&pt);
-
-    const UINT selected = TrackForegroundPopupMenu(
-        hwnd, menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt);
-    if (selected != 0 && !displayTopologyDirty) {
-        PostMessageW(hwnd, WM_COMMAND, selected, 0);
-    }
-
-    DestroyMenu(menu);
+    widgetHost.Send(hwnd, 13);
 }
 
 void DesktopOverlayWindow::UpdateMovingFence(POINT pt) {
@@ -1839,17 +1918,12 @@ void DesktopOverlayWindow::UpdateMovingFence(POINT pt) {
 
     const auto* topology = interactionTopology.signature.empty()
         ? nullptr : &interactionTopology;
-    if (topology) {
-        MonitorService::ApplyFenceBounds(proposedRect, *topology);
-    } else {
-        MonitorService::ApplyFenceBounds(proposedRect);
-    }
 
     SnapResult snap = snapManager.ApplySnap(
         moveContext.fenceId,
         proposedRect,
         fenceManager->GetAllFencesRef(),
-        topology ? *topology : displayTopologySnapshot
+        topology ? *topology : displayTopologySnapshot, fence->snapMode
     );
 
     RECT finalRect = snap.snappedRect;
@@ -1863,7 +1937,7 @@ void DesktopOverlayWindow::UpdateMovingFence(POINT pt) {
     const LONG offsetY = finalRect.top - fence->rect.top;
     fence->rect = finalRect;
 
-    currentSnapLines = snap.lines;
+    currentSnapLines = EqualRect(&finalRect, &snap.snappedRect) ? std::move(snap.lines) : std::vector<SnapLine>{};
 
     // A pure fence move does not change its content geometry. Translating the
     // cached item rectangles is substantially cheaper than recomputing the
@@ -1949,6 +2023,7 @@ void DesktopOverlayWindow::ShowItemTooltip(const std::wstring& fenceId, int item
     Fence* fence = fenceManager->GetFenceById(fenceId);
     if (!fence) return;
     if (itemIndex < 0 || itemIndex >= (int)fence->items.size()) return;
+    if (IsPendingFileMovePath(fence->items[itemIndex].fullPath)) return;
 
     if (!tooltipService) return;
 
@@ -1988,6 +2063,7 @@ void DesktopOverlayWindow::StartResize(const std::wstring& fenceId, ResizeEdge e
     Fence* fence = fenceManager->GetFenceById(fenceId);
     if (!fence || fence->locked) return;
 
+    snapManager.Clear();
     resizeContext.active = true;
     resizeContext.fenceId = fenceId;
     resizeContext.startMouse = pt;
@@ -2030,7 +2106,15 @@ void DesktopOverlayWindow::UpdateResize(POINT pt) {
 
     const auto* topology = interactionTopology.signature.empty()
         ? nullptr : &interactionTopology;
+    const auto snap = snapManager.ApplySnap(fence->id, newRect,
+        fenceManager->GetAllFencesRef(), interactionTopology, fence->snapMode, resizeContext.edge);
+    newRect = snap.snappedRect;
+    if (HasResizeEdge(resizeContext.edge, ResizeEdge::Left))
+        newRect.left = (std::min)(newRect.left, newRect.right - GridLayoutService::MIN_FENCE_WIDTH);
+    if (HasResizeEdge(resizeContext.edge, ResizeEdge::Top))
+        newRect.top = (std::min)(newRect.top, newRect.bottom - GridLayoutService::MIN_FENCE_HEIGHT);
     fenceManager->ResizeFence(resizeContext.fenceId, newRect, topology);
+    currentSnapLines = EqualRect(&fence->rect, &snap.snappedRect) ? snap.lines : std::vector<SnapLine>{};
     RequestRedraw();
 }
 
@@ -2040,6 +2124,7 @@ void DesktopOverlayWindow::EndResize() {
         CancelResize();
         return;
     }
+    currentSnapLines.clear();
     const std::wstring resizedFenceId = resizeContext.fenceId;
     const auto placementTopology = interactionTopology;
     const auto* topology = placementTopology.signature.empty()
@@ -2056,6 +2141,7 @@ void DesktopOverlayWindow::EndResize() {
 }
 
 void DesktopOverlayWindow::CancelResize() {
+    currentSnapLines.clear();
     if (!resizeContext.active &&
         interactionState != FenceInteractionState::ResizingFence) return;
 
@@ -2454,7 +2540,9 @@ void DesktopOverlayWindow::EndDraggingItem(POINT pt) {
         RestoreDraggedItemVisualState();
     }
 
+    desktopDragQuietUntil = GetTickCount64() + 750;
     ClearDragContext();
+    if (ok && target.type == DropTargetType::Desktop) ScheduleDesktopReconcile();
     RequestRedraw();
 }
 
@@ -2485,7 +2573,6 @@ bool DesktopOverlayWindow::DropItemToFence(const std::wstring& targetFenceId, PO
 
     DesktopItem* item = fenceManager->GetItem(dragContext.sourceFenceId, dragContext.sourceItemIndex);
     if (!item) return false;
-    const std::wstring itemName = item->name;
     POINT desktopOrigin{};
     const bool hasDesktopOrigin = fenceManager->GetItemDesktopOrigin(
         dragContext.sourceFenceId, item->fullPath, desktopOrigin);
@@ -2496,51 +2583,39 @@ bool DesktopOverlayWindow::DropItemToFence(const std::wstring& targetFenceId, PO
         const bool reordered = fenceManager->ReorderItemAtPoint(targetFenceId, item->fullPath, pt);
         if (reordered) {
             fenceManager->SaveConfig();
-            fenceManager->SyncLogicalDesktopPositions(targetFenceId);
         }
         return reordered;
     }
 
     if (targetFence->kind == FenceKind::Game) {
         const std::wstring path = item->fullPath;
-        const bool added = fenceManager->AddLogicalItem(
+        return fenceManager->AddLogicalItem(
             targetFenceId, path,
             hasDesktopOrigin ? desktopOrigin : POINT{ LONG_MIN, LONG_MIN });
-        if (added) {
-            fenceManager->RefreshAllFenceItems();
-            fenceManager->SaveConfig();
-        }
-        return added;
     }
 
-    if (fenceManager->IsLogicalItem(dragContext.sourceFenceId, item->fullPath) &&
-        !targetFence->isMappedFolder) {
+    if (!targetFence->UsesDirectory()) {
         const std::wstring path = item->fullPath;
-        const bool moved = fenceManager->MoveLogicalItem(
-            dragContext.sourceFenceId, targetFenceId, path);
+        const bool moved = fenceManager->IsLogicalItem(dragContext.sourceFenceId, path)
+            ? fenceManager->MoveLogicalItem(dragContext.sourceFenceId, targetFenceId, path)
+            : fenceManager->AddLogicalItem(targetFenceId, path,
+                hasDesktopOrigin ? desktopOrigin : POINT{ LONG_MIN, LONG_MIN });
         if (moved) {
             fenceManager->ReorderItemAtPoint(targetFenceId, path, pt);
             fenceManager->SaveConfig();
-            fenceManager->SyncLogicalDesktopPositions(targetFenceId);
         }
         return moved;
     }
 
-    if (!fileMoveService) return false;
-
-    std::wstring movedPath;
-    bool ok = MovePathWithConflictPrompt(item->fullPath, targetFence->folderPath, &movedPath);
-    if (ok) {
-        RefreshFenceAfterMove(dragContext.sourceFenceId, targetFenceId);
-        const std::wstring movedName = std::filesystem::path(movedPath).filename().wstring();
-        // 跨格子移动后重排序到目标位置
-        fenceManager->ReorderItemAtPoint(targetFenceId, movedName, pt);
-        if (hasDesktopOrigin) {
-            fenceManager->SetItemDesktopOrigin(targetFenceId, movedName, desktopOrigin);
-        }
-        fenceManager->SaveConfig();
-    }
-    return ok;
+    PendingFileMove move;
+    move.request.sourcePath = item->fullPath;
+    move.request.targetDirectory = targetFence->folderPath;
+    move.sourceFenceId = dragContext.sourceFenceId;
+    move.targetFenceId = targetFenceId;
+    move.dropPoint = pt;
+    move.desktopOrigin = desktopOrigin;
+    move.hasDesktopOrigin = hasDesktopOrigin;
+    return QueueFileMove(std::move(move));
 }
 
 bool DesktopOverlayWindow::DropItemToDesktop(POINT pt) {
@@ -2552,47 +2627,229 @@ bool DesktopOverlayWindow::DropItemToDesktop(POINT pt) {
     if (desktopPath.empty()) return false;
 
     if (!fileMoveService) return false;
-    struct NativeDesktopUpdateGuard {
-        NativeDesktopUpdateGuard() {
-            DesktopShellService::BeginNativeDesktopUpdate();
-        }
-        ~NativeDesktopUpdateGuard() {
-            DesktopShellService::EndNativeDesktopUpdate();
-        }
-    } updateGuard;
 
+    const int iconSize = (std::max)(1, GridLayoutService::GetRawDesktopIconSize(pt));
+    POINT desiredTopLeft = GridLayoutService::GetDraggedDesktopIconTopLeft(
+        dragContext.startMouse, dragContext.originalIconRect, pt, iconSize);
+    // At the left/top seam the icon can straddle two monitors. The pointer
+    // determines which screen owns the drop, including asynchronous moves.
+    if (const auto* monitor = MonitorService::FindMonitorForPoint(displayTopologySnapshot, pt)) {
+        const auto& work = monitor->workArea;
+        desiredTopLeft.x = (std::clamp)(desiredTopLeft.x, work.left, work.right - 1);
+        desiredTopLeft.y = (std::clamp)(desiredTopLeft.y, work.top, work.bottom - 1);
+    }
     if (fenceManager->IsLogicalItem(dragContext.sourceFenceId, itemPath)) {
-        const int iconSize = (std::max)(
-            1, GridLayoutService::GetRawDesktopIconSize(pt));
-        const POINT desiredTopLeft =
-            GridLayoutService::GetDraggedDesktopIconTopLeft(
-                dragContext.startMouse,
-                dragContext.originalIconRect, pt, iconSize);
-        const POINT snappedPoint =
-            DesktopShellService::SnapPointToDesktopGrid(
-                desiredTopLeft);
         const bool removed = fenceManager->RemoveLogicalItem(
             dragContext.sourceFenceId, itemPath,
-            &snappedPoint);
+            &desiredTopLeft);
         if (!removed) return false;
+        POINT actual{};
+        if (desktopIconLayoutService &&
+            DesktopShellService::GetPathPositionOnDesktop(itemPath, actual)) {
+            desktopIconLayoutService->RecordUserPlacement(
+                displayTopologySnapshot, itemPath, actual);
+        }
         return true;
     }
 
-    std::wstring movedPath;
-    bool ok = MovePathWithConflictPrompt(item->fullPath, desktopPath, &movedPath);
-    if (ok) {
-        if (!movedPath.empty()) {
-            const int iconSize = (std::max)(1, GridLayoutService::GetRawDesktopIconSize(pt));
-            const POINT desiredTopLeft = GridLayoutService::GetDraggedDesktopIconTopLeft(
-                dragContext.startMouse, dragContext.originalIconRect, pt, iconSize);
-            const POINT snappedPoint = DesktopShellService::SnapPointToDesktopGrid(desiredTopLeft);
-            DesktopShellService::PositionPathOnDesktop(
-                movedPath, snappedPoint);
-        }
-        RefreshFenceAfterMove(dragContext.sourceFenceId, L"");
-        fenceManager->SaveConfig();
+    PendingFileMove move;
+    move.request.sourcePath = itemPath;
+    move.request.targetDirectory = desktopPath;
+    move.sourceFenceId = dragContext.sourceFenceId;
+    move.positionOnDesktop = true;
+    move.dropPoint = desiredTopLeft;
+    return QueueFileMove(std::move(move));
+}
+
+bool DesktopOverlayWindow::IsPendingFileMovePath(const std::wstring& path) const {
+    auto keyFor = [](const std::wstring& value) {
+        std::wstring key = std::filesystem::path(value).lexically_normal().wstring();
+        while (key.size() > 3 && (key.back() == L'\\' || key.back() == L'/')) key.pop_back();
+        return key;
+    };
+    const std::wstring key = keyFor(path);
+    for (const auto& pending : pendingFileMoves) {
+        const std::wstring source = keyFor(pending.request.sourcePath);
+        const size_t common = (std::min)(key.size(), source.size());
+        if (_wcsnicmp(key.c_str(), source.c_str(), common) == 0 &&
+            (key.size() == source.size() ||
+             (key.size() > common && key[common] == L'\\') ||
+             (source.size() > common && source[common] == L'\\'))) return true;
     }
-    return ok;
+    return false;
+}
+
+bool DesktopOverlayWindow::QueueFileMove(PendingFileMove move) {
+    if (!hwnd || exitAfterFileMoves || move.request.sourcePath.empty() ||
+        move.request.targetDirectory.empty()) return false;
+    // The Shell already supplied absolute paths. Do not resolve file handles
+    // here: a disconnected mapped share can block the UI just to deduplicate.
+    if (IsPendingFileMovePath(move.request.sourcePath)) return false;
+    if (!move.targetFenceId.empty()) {
+        const auto* target = fenceManager->GetFenceById(move.targetFenceId);
+        if (!target || !target->UsesDirectory()) return false;
+        move.targetRect = target->rect;
+        move.targetViewMode = target->viewMode;
+        move.targetScrollOffset = target->scrollOffset;
+        move.targetSearchQuery = target->searchQuery;
+    }
+    move.topologyGeneration = topologyGeneration;
+    if (move.positionOnDesktop) {
+        if (const auto* monitor = MonitorService::FindMonitorForPoint(
+                displayTopologySnapshot, move.dropPoint)) {
+            move.desktopPlacement = MonitorService::CapturePoint96(
+                move.dropPoint, *monitor);
+        }
+    }
+    pendingFileMoves.push_back(std::move(move));
+    if (!SetTimer(hwnd, FILE_MOVE_TIMER_ID, 50, nullptr)) {
+        pendingFileMoves.pop_back();
+        return false;
+    }
+    // Start on the next event-loop turn so the mouse-up/drop callback returns
+    // immediately and releases its drag visual before filesystem work begins.
+    return true;
+}
+
+void DesktopOverlayWindow::ProcessFileMoves() {
+    if (fileMoveCompletionActive || pendingFileMoves.empty()) return;
+    // Completion may rebuild item arrays or show a conflict dialog. Never do
+    // that while another drag still references an item index or old geometry.
+    if (interactionState != FenceInteractionState::None || moveContext.active ||
+        resizeContext.active || displayTopologyDirty ||
+        displayTopologyRefreshPending || !IsWindowEnabled(hwnd)) return;
+    GUITHREADINFO gui{ sizeof(gui) };
+    if (GetGUIThreadInfo(0, &gui) &&
+        (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE))) return;
+
+    AsyncFileMoveOutcome outcome;
+    if (!asyncFileMoves.IsBusy()) {
+        const auto& next = pendingFileMoves.front();
+        bool targetValid = true;
+        if (!next.targetFenceId.empty()) {
+            const auto* target = fenceManager->GetFenceById(next.targetFenceId);
+            targetValid = target && target->UsesDirectory() &&
+                _wcsicmp(std::filesystem::path(target->folderPath).lexically_normal().c_str(),
+                    std::filesystem::path(next.request.targetDirectory).lexically_normal().c_str()) == 0;
+        }
+        if (targetValid && asyncFileMoves.Start(next.request)) return;
+    } else if (!asyncFileMoves.TryTakeResult(outcome)) {
+        return;
+    }
+
+    fileMoveCompletionActive = true;
+    // Copy metadata before any modal dialog: message pumping can append moves.
+    PendingFileMove move = pendingFileMoves.front();
+    if (outcome.result == FileMoveResult::Conflict) {
+        const std::wstring targetPath = (std::filesystem::path(
+            move.request.targetDirectory) /
+            std::filesystem::path(move.request.sourcePath).filename()).wstring();
+        const std::wstring message = L"目标位置已存在同名文件：\n\n" +
+            targetPath + L"\n\n选择“是”覆盖，选择“否”跳过。";
+        const int choice = MessageBoxW(hwnd, message.c_str(),
+            L"DeskTodo - 文件冲突", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (choice == IDYES) {
+            pendingFileMoves.front().request.overwrite = true;
+            fileMoveCompletionActive = false;
+            return;
+        }
+    } else if (outcome.result == FileMoveResult::Success ||
+               outcome.result == FileMoveResult::SameLocation) {
+        if (outcome.result == FileMoveResult::Success) {
+            DesktopShellService::ForgetPathSuppression(move.request.sourcePath);
+            fenceManager->CommitMappedMove(move.request.sourcePath, outcome.movedPath);
+            forceFullRedraw = true;
+        }
+        if (move.positionOnDesktop && !outcome.movedPath.empty()) {
+            POINT position = move.dropPoint;
+            bool canPosition = !displayTopologyRefreshPending &&
+                move.topologyGeneration == topologyGeneration;
+            if (!displayTopologyRefreshPending && move.desktopPlacement.valid) {
+                const auto* monitor = MonitorService::FindMonitorById(
+                    displayTopologySnapshot, move.desktopPlacement.monitorId);
+                canPosition = monitor != nullptr;
+                if (monitor) position = MonitorService::MaterializePoint96(
+                    move.desktopPlacement, *monitor);
+            }
+            // If the drop monitor went offline during the copy, leave the
+            // new file to Explorer; never apply stale pixels to another panel.
+            if (canPosition && DesktopShellService::PositionPathOnDesktop(
+                    outcome.movedPath, position)) {
+                POINT actual{};
+                if (desktopIconLayoutService &&
+                    DesktopShellService::GetPathPositionOnDesktop(outcome.movedPath, actual)) {
+                    desktopIconLayoutService->RecordUserPlacement(
+                        displayTopologySnapshot, outcome.movedPath, actual);
+                }
+            }
+        }
+        std::vector<std::wstring> sourceGroups;
+        for (const auto& fence : fenceManager->GetAllFencesRef()) {
+            if (fenceManager->IsLogicalItem(fence.id, move.request.sourcePath)) {
+                sourceGroups.push_back(fence.id);
+            }
+        }
+        for (const auto& sourceId : sourceGroups) {
+            // Settings or a restored layout can replace a source fence during
+            // a copy. Clear membership by the completed path, never by an old
+            // item index or only the original fence ID.
+            fenceManager->RemoveLogicalItem(sourceId, move.request.sourcePath);
+        }
+        const Fence* target = move.targetFenceId.empty() ? nullptr :
+            fenceManager->GetFenceById(move.targetFenceId);
+        const bool sameTarget = target && target->UsesDirectory() &&
+            _wcsicmp(std::filesystem::path(target->folderPath).lexically_normal().c_str(),
+                std::filesystem::path(move.request.targetDirectory).lexically_normal().c_str()) == 0;
+        // Queue coordinates describe the old content viewport. If it changed
+        // during a long copy, append using the current order instead of
+        // inserting at an unrelated old screen coordinate.
+        const bool sameViewport = sameTarget &&
+            EqualRect(&target->rect, &move.targetRect) &&
+            target->viewMode == move.targetViewMode &&
+            target->scrollOffset == move.targetScrollOffset &&
+            target->searchQuery == move.targetSearchQuery;
+        if (outcome.result == FileMoveResult::SameLocation)
+            RefreshFenceAfterMove(move.sourceFenceId, sameTarget ? move.targetFenceId : L"");
+        if (sameViewport &&
+            move.topologyGeneration == topologyGeneration &&
+            !displayTopologyRefreshPending) {
+            if (move.previousDropPath) {
+                fenceManager->InsertMappedDrop(move.targetFenceId, outcome.movedPath,
+                    move.dropPoint, *move.previousDropPath);
+            } else {
+                fenceManager->ReorderItemAtPoint(move.targetFenceId, outcome.movedPath, move.dropPoint);
+            }
+            if (move.hasDesktopOrigin) fenceManager->SetItemDesktopOrigin(
+                move.targetFenceId, outcome.movedPath, move.desktopOrigin);
+        }
+        fenceManager->SaveConfig();
+    } else if (outcome.result == FileMoveResult::CopyCompletedSourceRetained) {
+        RefreshFenceAfterMove(move.sourceFenceId, move.targetFenceId);
+        const std::wstring message = L"目标已保留完整副本：\n" + outcome.movedPath +
+            L"\n\n原目录有文件未能删除，可能仍被程序占用。请检查原目录和目标目录后再整理；如覆盖了同名目录，旧目录备份也已保留。";
+        MessageBoxW(hwnd, message.c_str(), L"DeskTodo", MB_OK | MB_ICONWARNING);
+    } else {
+        const std::wstring message = L"未能移动：\n" + move.request.sourcePath +
+            L"\n\n请检查目标目录、可用空间或文件占用情况。";
+        MessageBoxW(hwnd, message.c_str(), L"DeskTodo", MB_OK | MB_ICONWARNING);
+    }
+    if (move.oleCompletion) {
+        move.oleCompletion->CompleteOne(
+            outcome.result == FileMoveResult::Success ||
+            outcome.result == FileMoveResult::SameLocation);
+    }
+    desktopDragQuietUntil = GetTickCount64() + 750;
+    pendingFileMoves.pop_front();
+    fileMoveCompletionActive = false;
+    if (move.positionOnDesktop) ScheduleDesktopReconcile();
+    RequestRedraw();
+    if (pendingFileMoves.empty()) {
+        KillTimer(hwnd, FILE_MOVE_TIMER_ID);
+        if (exitAfterFileMoves) {
+            exitAfterFileMoves = false;
+            RequestExit();
+        }
+    }
 }
 
 bool DesktopOverlayWindow::MovePathWithConflictPrompt(const std::wstring& sourcePath,
@@ -2632,6 +2889,7 @@ void DesktopOverlayWindow::RefreshFenceAfterMove(const std::wstring& sourceFence
     if (!targetFenceId.empty() && targetFenceId != sourceFenceId) {
         fenceManager->RefreshFenceItems(targetFenceId);
     }
+    forceFullRedraw = true;
     RequestRedraw();
 }
 
@@ -2669,7 +2927,8 @@ void DesktopOverlayWindow::OnDropFiles(HDROP hDrop) {
 }
 
 bool DesktopOverlayWindow::HandleDroppedPaths(
-    const std::vector<std::wstring>& paths, POINT pt) {
+    const std::vector<std::wstring>& paths, POINT pt,
+    std::shared_ptr<OleFileMoveCompletion> oleCompletion) {
     if (displayTopologyDirty || paths.empty()) return false;
 
     auto hit = fenceManager->HitTest(pt);
@@ -2681,52 +2940,80 @@ bool DesktopOverlayWindow::HandleDroppedPaths(
     if (!targetFence || targetFence->collapsed ||
         targetFence->kind == FenceKind::Clock) return false;
     const std::wstring targetFenceId = targetFence->id;
-    const bool mappedFolder = targetFence->isMappedFolder;
+    const bool mappedFolder = targetFence->UsesDirectory();
+    const bool managed = targetFence->IsManaged();
     const FenceKind targetKind = targetFence->kind;
     const std::wstring mappedFolderPath = targetFence->folderPath;
 
-    DesktopShellService::BeginNativeDesktopUpdate();
-    std::vector<std::wstring> addedNames;
+    if (mappedFolder) {
+        bool queued = false;
+        auto previous = std::make_shared<std::wstring>();
+        for (const auto& sourcePath : paths) {
+            PendingFileMove move;
+            if (managed && IsDesktopFilesystemPath(sourcePath)) {
+                move.hasDesktopOrigin = DesktopShellService::GetPathPositionOnDesktop(sourcePath, move.desktopOrigin);
+            }
+            move.previousDropPath = previous;
+            move.request.sourcePath = sourcePath;
+            move.request.targetDirectory = mappedFolderPath;
+            move.targetFenceId = targetFenceId;
+            move.dropPoint = pt;
+            move.oleCompletion = oleCompletion;
+            const bool accepted = QueueFileMove(std::move(move));
+            if (!accepted && oleCompletion) oleCompletion->CompleteOne(false);
+            queued = accepted || queued;
+        }
+        return queued;
+    }
+
+    desktopDragQuietUntil = GetTickCount64() + 750;
+    std::vector<std::wstring> addedPaths;
+    const int insertion = GridLayoutService::GetItemInsertionIndex(
+        pt, targetFence->items, targetFence->viewMode);
+    std::vector<std::wstring> sources;
+    for (const auto& fence : fenceManager->GetAllFencesRef()) {
+        if (fence.isMappedFolder || fence.id == targetFenceId) continue;
+        if (std::any_of(paths.begin(), paths.end(), [&](const auto& path) {
+            return fenceManager->IsLogicalItem(fence.id, path);
+        })) sources.push_back(fence.id);
+    }
     int failedCount = 0;
     for (const auto& sourcePath : paths) {
         if (sourcePath.empty()) continue;
+        if (IsPendingFileMovePath(sourcePath)) {
+            ++failedCount;
+            continue;
+        }
         POINT originalPosition{};
         const bool fromDesktop =
             IsDesktopFilesystemPath(sourcePath) &&
             DesktopShellService::GetPathPositionOnDesktop(
                 sourcePath, originalPosition);
         bool added = false;
-        std::wstring addedName = std::filesystem::path(sourcePath).filename().wstring();
-        if (targetFence->isMappedFolder) {
-            // A mapped fence is an actual directory view, so dropping into it
-            // retains the established physical move semantics.
-            std::wstring movedPath;
-            added = MovePathWithConflictPrompt(
-                sourcePath, mappedFolderPath, &movedPath, false);
-            if (added) addedName = std::filesystem::path(movedPath).filename().wstring();
-        } else {
-            // A normal fence is logical grouping only. Keep files, shortcuts,
-            // executables and whole project directories at their source path.
-            added = fenceManager->AddLogicalItem(
-                targetFenceId, sourcePath,
-                fromDesktop ? originalPosition : POINT{ LONG_MIN, LONG_MIN }, true);
-        }
+        // A normal fence groups files without copying directory trees.
+        added = fenceManager->AddLogicalItem(
+            targetFenceId, sourcePath,
+            fromDesktop ? originalPosition : POINT{ LONG_MIN, LONG_MIN }, true);
         if (added) {
-            addedNames.push_back(addedName);
+            addedPaths.push_back(sourcePath);
         } else {
             ++failedCount;
         }
     }
 
-    if (!addedNames.empty()) {
-        DesktopShellService::ReconcileSuppressedDesktopPaths();
+    if (!addedPaths.empty()) {
+        for (const auto& source : sources) fenceManager->RefreshFenceItems(source, false);
+        fenceManager->RefreshFenceItems(targetFenceId, false);
+        fenceManager->InsertItemsAt(targetFenceId, addedPaths, insertion);
+        fenceManager->SaveConfig();
+        forceFullRedraw = true;
     }
-    DesktopShellService::EndNativeDesktopUpdate();
+    desktopDragQuietUntil = GetTickCount64() + 750;
 
     if (failedCount > 0) {
         const std::wstring message = targetKind == FenceKind::Game
             ? L"\u6e38\u620f\u5bb9\u5668\u53ea\u80fd\u6536\u7eb3\u4e00\u4e2a .lnk\u3001.url \u6216 .exe \u542f\u52a8\u9879\u3002"
-            : (L"本次拖入成功 " + std::to_wstring(addedNames.size()) +
+            : (L"本次拖入成功 " + std::to_wstring(addedPaths.size()) +
                L" 项，失败 " + std::to_wstring(failedCount) +
                (mappedFolder
                     ? L" 项。\n失败项可能被其他程序占用。"
@@ -2735,12 +3022,6 @@ bool DesktopOverlayWindow::HandleDroppedPaths(
                     MB_OK | MB_ICONWARNING | MB_TOPMOST);
     }
 
-    // Only the target changed. A full refresh can synchronously rescan every
-    // mapped/network folder and make a successful drop appear frozen.
-    fenceManager->RefreshFenceItems(
-        targetFenceId, false);
-    // 外部拖入的文件追加到末尾（顺序）
-    fenceManager->SaveConfig();
     targetFence = fenceManager->GetFenceById(targetFenceId);
     if (fenceManager->GetIconCache()) {
         if (targetFence) {
@@ -2748,7 +3029,7 @@ bool DesktopOverlayWindow::HandleDroppedPaths(
         }
     }
     RequestRedraw();
-    return !addedNames.empty();
+    return !addedPaths.empty();
 }
 
 void DesktopOverlayWindow::ShowItemContextMenu(POINT pt) {
@@ -2758,14 +3039,16 @@ void DesktopOverlayWindow::ShowItemContextMenu(POINT pt) {
 
     Fence* fence = fenceManager->GetFenceById(itemFenceId);
     if (!fence || itemIdx >= (int)fence->items.size()) return;
+    if (IsPendingFileMovePath(fence->items[itemIdx].fullPath)) return;
 
-    const ItemContextMenuResult result = DesktopShellService::ShowItemContextMenu(
-        hwnd, fence->items[itemIdx].fullPath, pt);
+    const auto itemPath = fence->items[itemIdx].fullPath;
+    const ItemContextMenuResult result = DesktopShellService::ShowItemContextMenu(hwnd, itemPath, pt);
     if (result == ItemContextMenuResult::BackupLayout) {
         BackupLayout();
     } else if (result == ItemContextMenuResult::RestoreLayout) {
         RestoreLayout();
     } else if (result == ItemContextMenuResult::ShellCommand) {
+        ScheduleDesktopReconcile();
         fenceManager->RefreshFenceItems(itemFenceId);
         RequestRedraw();
     }
@@ -2894,25 +3177,127 @@ DesktopOverlayWindow::CollectLogicalMemberPaths() const {
 void DesktopOverlayWindow::RestoreDesktopIconsAfterTopology(
     const MonitorService::DisplayTopologySnapshot& topology) {
     if (!desktopIconLayoutService || topology.signature.empty()) return;
-
+    desktopViewReplaced = false;
     desktopIconLayoutService->BeginTopologyRecovery(
         topology, CollectLogicalMemberPaths());
 }
 
+bool DesktopOverlayWindow::DesktopSyncAllowed() const {
+    return !exitInProgress && !displayTopologyDirty && !dragContext.active &&
+        interactionState == FenceInteractionState::None && !fileMoveCompletionActive &&
+        !nativeDesktopMouseDown && !nativeDesktopCapturePending &&
+        !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && GetTickCount64() >= desktopDragQuietUntil;
+}
+
 void DesktopOverlayWindow::SyncStableDesktopIconLayout(
     const MonitorService::DisplayTopologySnapshot& topology) {
-    if (!desktopIconLayoutService || displayTopologyDirty ||
+    if (!desktopIconLayoutService || displayTopologyDirty || displayTopologyRefreshPending ||
+        topologyFramePending || !topologyReady || !watchedDesktopIconWindow ||
+        !pendingFileMoves.empty() || !IsWindowEnabled(hwnd) ||
+        nativeDesktopMouseDown || nativeDesktopCapturePending ||
+        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
         topology.signature.empty() ||
         topology.signature != displayTopologySignature) {
         return;
     }
 
     const auto excludedPaths = CollectLogicalMemberPaths();
-    if (desktopIconLayoutService->HasPendingTopologyRecovery()) {
-        desktopIconLayoutService->ProcessTopologyRecoveryBatch(6);
+    if (fenceManager->HasRestoredLayout()) {
+        if (desktopIconLayoutService->CaptureStable(topology, excludedPaths, true)) {
+            fenceManager->AcknowledgeRestoredLayout();
+            desktopViewReplaced = false;
+        }
         return;
     }
-    desktopIconLayoutService->CaptureStable(topology, excludedPaths);
+    if (desktopViewReplaced) RestoreDesktopIconsAfterTopology(topology);
+    if (desktopIconLayoutService->HasPendingTopologyRecovery()) {
+        auto fences = widgetHost.Occupied();
+        for (const auto& fence : fenceManager->GetAllFencesRef())
+            if (fence.monitorOnline) fences.push_back(fence.rect);
+        if (!desktopIconLayoutService->PrepareRecovery(topology, excludedPaths, fences) ||
+            !DesktopSyncAllowed()) return;
+        desktopIconLayoutService->ProcessTopologyRecoveryBatch(6, excludedPaths);
+        return;
+    }
+    const auto now = GetTickCount64();
+    if (desktopViewDirty || desktopIconLayoutService->NeedsLayoutConfirmation() ||
+        now - lastPassiveCapture >= 30000) {
+        desktopViewDirty = false;
+        lastPassiveCapture = now;
+        desktopIconLayoutService->CaptureStable(topology, excludedPaths);
+    }
+}
+
+void DesktopOverlayWindow::ObserveNativeDesktopMouse(const RAWMOUSE& mouse) {
+    if (!(mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP)) &&
+        !explorerDrop.Tracking() && (!nativeDesktopMouseDown || nativeDesktopMouseMoved)) return;
+    POINT point{};
+    if (!GetPhysicalCursorPos(&point)) return;
+    if (!exitInProgress && !displayTopologyDirty && topologyReady &&
+        (explorerDrop.Tracking() || (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN))) {
+        explorerDrop.Observe(hwnd, watchedDesktopIconWindow, mouse, point, widgetHost.Roots());
+        if (slowLayerTimer && explorerDrop.Tracking()) {
+            slowLayerTimer = false;
+            SetTimer(hwnd, DESKTOP_LAYER_TIMER_ID, 150, nullptr);
+        }
+    }
+    if (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) {
+        const HWND target = WindowFromPoint(point);
+        nativeDesktopMouseDown = watchedDesktopIconWindow &&
+            (target == watchedDesktopIconWindow || IsChild(watchedDesktopIconWindow, target));
+        nativeDesktopMouseMoved = false;
+        if (nativeDesktopMouseDown) {
+            nativeDesktopMouseStart = point;
+            nativeDesktopDragTopology = displayTopologySignature;
+        }
+    }
+    if (nativeDesktopMouseDown &&
+        (std::abs(point.x - nativeDesktopMouseStart.x) >= DRAG_START_THRESHOLD ||
+         std::abs(point.y - nativeDesktopMouseStart.y) >= DRAG_START_THRESHOLD)) {
+        nativeDesktopMouseMoved = true;
+    }
+    if (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) {
+        if (nativeDesktopMouseDown && nativeDesktopMouseMoved) {
+            desktopDragQuietUntil = GetTickCount64() + 750;
+            nativeDesktopCapturePending = true;
+            nativeDesktopCaptureAttempts = 0;
+            // Explorer commits its item coordinates after mouse-up. Persist
+            // those actual positions promptly, before a subsequent power-off.
+            SetTimer(hwnd, NATIVE_DESKTOP_CAPTURE_TIMER_ID, 100, nullptr);
+        }
+        nativeDesktopMouseDown = false;
+        nativeDesktopMouseMoved = false;
+    }
+}
+
+void DesktopOverlayWindow::CaptureNativeDesktopDrop() {
+    KillTimer(hwnd, NATIVE_DESKTOP_CAPTURE_TIMER_ID);
+    if (!nativeDesktopCapturePending) return;
+    if (nativeDesktopMouseDown || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+        interactionState != FenceInteractionState::None || displayTopologyDirty) {
+        SetTimer(hwnd, NATIVE_DESKTOP_CAPTURE_TIMER_ID, 100, nullptr);
+        return;
+    }
+    nativeDesktopCapturePending = false;
+    const auto topology = MonitorService::CaptureTopology();
+    // A projected position after unplugging a monitor is not a user drop.
+    if (!desktopIconLayoutService || topology.signature.empty() ||
+        topology.signature != nativeDesktopDragTopology ||
+        topology.signature != displayTopologySignature) return;
+    const auto paths = DesktopShellService::GetSelectedDesktopPaths();
+    bool retry = paths.empty();
+    for (const auto& path : paths) {
+        POINT point{};
+        if (DesktopShellService::IsPathSuppressedOnDesktop(path)) continue;
+        if (!DesktopShellService::GetPathPositionOnDesktop(path, point) ||
+            !desktopIconLayoutService->RecordUserPlacement(topology, path, point)) {
+            retry = true;
+        }
+    }
+    if (retry && ++nativeDesktopCaptureAttempts < 6) {
+        nativeDesktopCapturePending = true;
+        SetTimer(hwnd, NATIVE_DESKTOP_CAPTURE_TIMER_ID, 100, nullptr);
+    }
 }
 
 void DesktopOverlayWindow::ScheduleDisplayTopologyRefresh(bool forceRecovery) {
@@ -2937,6 +3322,7 @@ void DesktopOverlayWindow::RefreshDisplayTopology() {
     // immutable interactionTopology snapshot and the topology transaction is
     // committed after the button is released.
     const bool pointerInteraction =
+        nativeDesktopMouseDown || nativeDesktopCapturePending ||
         moveContext.active || resizeContext.active ||
         interactionState == FenceInteractionState::PressedTitleBar ||
         interactionState == FenceInteractionState::MovingFence ||
@@ -2976,27 +3362,11 @@ void DesktopOverlayWindow::RefreshDisplayTopology() {
                 return;
             }
 
-            // A power-cycle can recreate the DWM/D2D path without changing
-            // the virtual desktop rectangle. Always start the recovery with
-            // a fresh target, and release it before EnsureBackbuffer can
-            // replace the DIB/DC.
-            ResetRenderResources();
-            if (!EnsureBackbuffer(newWidth, newHeight)) {
-                topologyReady = false;
-                ArmDisplayTopologyRefreshTimer();
-                return;
-            }
-
+            // Render publishes a complete replacement at the content bounds.
+            // Never grow the HWND to desktop size between two valid frames.
             displayTopologyDirty = true;
-            if (desktopHostWindow && !IsWindow(desktopHostWindow)) {
-                AttachToDesktopHost(virtualScreen);
-            }
-            if (!PositionForVirtualScreen(virtualScreen)) {
-                displayTopologyDirty = false;
-                topologyReady = false;
-                ArmDisplayTopologyRefreshTimer();
-                return;
-            }
+            ResetRenderResources();
+            PlaceInDesktopLayer();
 
             forceFullRedraw = true;
             backbufferHasCompleteFrame = false;
@@ -3005,16 +3375,13 @@ void DesktopOverlayWindow::RefreshDisplayTopology() {
             topologyReady = false;
             topologyFramePending = true;
             topologyFrameSerial = topologyRefreshSerial;
-            const bool fenceTopologyChanged =
-                fenceManager->ApplyDisplayTopology(topology);
-            if (fenceTopologyChanged) fenceManager->SaveConfig();
-            ++topologyGeneration;
+            // Rebuild the compositor only. Replaying old icon or fence anchors
+            // on a duplicate broadcast can undo a just-completed user drag.
             currentSnapLines.clear();
             displayTopologySnapshot = topology;
             displayRecoveryPending = false;
             displayTopologyDirty = false;
             displayTopologyRefreshPending = true;
-            RestoreDesktopIconsAfterTopology(topology);
             UpdateBlackHoleBackgroundSize();
             RequestRedraw();
             return;
@@ -3067,19 +3434,8 @@ void DesktopOverlayWindow::RefreshDisplayTopology() {
     // Force a fresh D2D target even when the virtual desktop keeps the same
     // size: the display path/DWM surface may have been recreated underneath.
     ResetRenderResources();
-    if (!EnsureBackbuffer(newWidth, newHeight)) {
-        displayTopologyDirty = false;
-        ArmDisplayTopologyRefreshTimer();
-        return;
-    }
-    if (desktopHostWindow && !IsWindow(desktopHostWindow)) {
-        AttachToDesktopHost(virtualScreen);
-    }
-    if (!PositionForVirtualScreen(virtualScreen)) {
-        displayTopologyDirty = false;
-        ArmDisplayTopologyRefreshTimer();
-        return;
-    }
+    // Wait for ApplyDisplayTopology before calculating the new surface.
+    PlaceInDesktopLayer();
     // Even when the virtual rectangle keeps the same size, monitor work areas
     // or DPI may have changed. The existing local DIB is not a valid complete
     // frame for the new topology.
@@ -3101,6 +3457,7 @@ void DesktopOverlayWindow::RefreshDisplayTopology() {
     currentSnapLines.clear();
     displayTopologySignature = topology.signature;
     displayTopologySnapshot = topology;
+    displayRecoveryPending = false;
     topologyCandidate = {};
     topologyCandidateSamples = 0;
     displayTopologyDirty = false;
@@ -3125,7 +3482,22 @@ LRESULT CALLBACK DesktopOverlayWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM
 }
 
 LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
+    static const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    if (taskbarCreated && msg == taskbarCreated && !exitInProgress && nid.hWnd) {
+        CreateTrayIcon(GetModuleHandleW(nullptr));
+        return 0;
+    }
     switch (msg) {
+    case WM_INPUT: {
+        RAWINPUT input{};
+        UINT bytes = sizeof(input);
+        const UINT received = GetRawInputData(reinterpret_cast<HRAWINPUT>(lp),
+            RID_INPUT, &input, &bytes, sizeof(RAWINPUTHEADER));
+        if (received != static_cast<UINT>(-1) && input.header.dwType == RIM_TYPEMOUSE) {
+            ObserveNativeDesktopMouse(input.data.mouse);
+        }
+        return DefWindowProc(hwnd, msg, wp, lp);
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);
@@ -3136,6 +3508,11 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_MOUSEACTIVATE:
+        // A desktop overlay must never become the foreground application just
+        // because a fence or one of its items was clicked.
+        return MA_NOACTIVATE;
 
     case WM_NCHITTEST: {
         POINT pt{};
@@ -3153,6 +3530,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
 
         std::wstring newHover = hit.hit ? hit.fenceId : L"";
         if (newHover != hoverFenceId) {
+            if (!hoverFenceId.empty()) fenceManager->ClearItemHover(hoverFenceId);
             hoverFenceId = newHover;
             RequestRedraw();
         }
@@ -3257,6 +3635,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             Fence* fence = hitFence;
             if (fence && !fence->locked) {
                 interactionState = FenceInteractionState::PressedTitleBar;
+                snapManager.Clear();
                 moveContext.active = true;
                 moveContext.hasMoved = false;
                 moveContext.fenceId = hit.fenceId;
@@ -3290,6 +3669,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (fence && itemIdx < (int)fence->items.size()) {
                 FileService::ShellOpenFile(fence->items[itemIdx].fullPath);
             }
+            PlaceInDesktopLayer();
             return 0;
         }
 
@@ -3349,7 +3729,24 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_MOUSELEAVE:
+        trackingMouseLeave = false;
+        if (interactionState == FenceInteractionState::None) {
+            CancelTooltipTimer();
+            HideTooltip();
+            if (!hoverFenceId.empty()) {
+                fenceManager->ClearItemHover(hoverFenceId);
+                hoverFenceId.clear();
+                RequestRedraw();
+            }
+        }
+        return 0;
+
     case WM_MOUSEMOVE: {
+        if (!trackingMouseLeave) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            trackingMouseLeave = TrackMouseEvent(&track) != FALSE;
+        }
         POINT pt{};
         if (!TryGetOverlayPointer(hwnd, pt)) return 0;
 
@@ -3393,8 +3790,11 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         std::wstring itemFenceId;
         int itemIdx = fenceManager->HitTestItem(pt, itemFenceId);
         if (itemIdx >= 0) {
-            fenceManager->SetItemHover(pt);
-            RequestRedraw();
+            const auto* item = fenceManager->GetItem(itemFenceId, itemIdx);
+            if (item && !item->hovered) {
+                fenceManager->SetItemHover(pt);
+                RequestRedraw();
+            }
 
             if (!tooltipTimerActive || tooltipFenceId != itemFenceId || tooltipItemIndex != itemIdx) {
                 StartTooltipTimer(itemFenceId, itemIdx);
@@ -3418,7 +3818,9 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_LBUTTONUP: {
-        if (displayTopologyDirty) {
+        if (displayTopologyDirty || (displayTopologyRefreshPending &&
+            interactionState != FenceInteractionState::None &&
+            MonitorService::CaptureTopology().signature != displayTopologySignature)) {
             CancelInteractionsForTopology();
             return 0;
         }
@@ -3431,6 +3833,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (interactionState == FenceInteractionState::ResizingFence) {
+            UpdateResize(pt);
             EndResize();
             return 0;
         }
@@ -3448,6 +3851,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         if (interactionState == FenceInteractionState::MovingFence ||
             interactionState == FenceInteractionState::PressedTitleBar) {
 
+            if (interactionState == FenceInteractionState::MovingFence) UpdateMovingFence(pt);
             bool shouldSave = moveContext.hasMoved;
             const std::wstring movedFenceId = moveContext.fenceId;
             const auto placementTopology = interactionTopology;
@@ -3499,12 +3903,13 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         if (!data || data->dwData != 1 || !data->lpData || data->cbData < sizeof(wchar_t)) {
             return FALSE;
         }
-        const auto* command = static_cast<const wchar_t*>(data->lpData);
-        if (_wcsicmp(command, AppCommand::Show) == 0) {
+        std::wstring command;
+        if (!AppCommand::DecodeForwardedCommand(data->lpData, data->cbData, command)) return FALSE;
+        if (_wcsicmp(command.c_str(), AppCommand::Show) == 0) {
             PostMessageW(hwnd, WM_DESKTODO_ASYNC_SHOW, 0, 0);
             return TRUE;
         }
-        if (_wcsicmp(command, AppCommand::Settings) == 0) {
+        if (_wcsicmp(command.c_str(), AppCommand::Settings) == 0) {
             PostMessageW(hwnd, WM_DESKTODO_ASYNC_SETTINGS, 0, 0);
             return TRUE;
         }
@@ -3521,19 +3926,38 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESKTODO_DESKTOP_VIEW_EVENT:
-        if (interactionState ==
-                FenceInteractionState::None &&
-            !displayTopologyDirty) {
-            DesktopShellService::
-                ReconcileSuppressedDesktopPaths();
-            EnsureDesktopViewEventHook();
-        } else {
-            ScheduleDesktopReconcile();
-        }
+        // A single drop may emit several Shell events. Coalesce them before
+        // inspecting the view, including events posted during COM calls.
+        desktopEventQueued = false;
+        desktopViewDirty = true;
+        ScheduleDesktopReconcile();
         return 0;
 
+    case WM_SYSCOMMAND:
+        if ((wp & 0xfff0) == SC_MINIMIZE && !exitInProgress) return 0;
+        break;
     case WM_TIMER: {
-        if (wp == TOOLTIP_TIMER_ID) {
+        if (wp == DESKTOP_LAYER_TIMER_ID) {
+            if (!exitInProgress) widgetHost.ResumeIfRequested(hwnd);
+            // Leave the registered target alive through OLE's final Drop
+            // callback. The timer also handles an interrupted mouse-up.
+            if (displayTopologyDirty) explorerDrop.Reset();
+            else explorerDrop.Tick(hwnd, watchedDesktopIconWindow);
+            const bool toolWindows = !fenceManager->GetAllFencesRef().empty();
+            const bool repair = !exitInProgress && toolWindows && !displayTopologyDirty &&
+                desktopLayer.Bound() && desktopLayer.NeedsObservation(hwnd, widgetHost.ProcessId());
+            if (repair) PlaceInDesktopLayer();
+            const bool idle = !repair && !explorerDrop.Tracking() && !displayTopologyDirty &&
+                (!toolWindows || (topologyReady && GetForegroundWindow() != desktopLayer.Host()));
+            if (idle != slowLayerTimer) {
+                slowLayerTimer = idle;
+                SetTimer(hwnd, DESKTOP_LAYER_TIMER_ID, idle ? (toolWindows ? 350 : 650) : 150, nullptr);
+            }
+        } else if (wp == NATIVE_DESKTOP_CAPTURE_TIMER_ID) {
+            CaptureNativeDesktopDrop();
+        } else if (wp == FILE_MOVE_TIMER_ID) {
+            ProcessFileMoves();
+        } else if (wp == TOOLTIP_TIMER_ID) {
             const std::wstring pendingFenceId = tooltipFenceId;
             const int pendingItemIndex = tooltipItemIndex;
             CancelTooltipTimer();
@@ -3570,31 +3994,58 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else if (wp == DESKTOP_RECONCILE_TIMER_ID) {
             KillTimer(hwnd, DESKTOP_RECONCILE_TIMER_ID);
-            if (interactionState == FenceInteractionState::None &&
-                !displayTopologyDirty) {
+            desktopReconcileScheduled = false;
+            // Visibility is independent from layout capture. If Explorer
+            // re-enumerates children after a drop, hide only leaked members
+            // promptly instead of waiting through the layout quiet period.
+            if (!exitInProgress && !displayTopologyDirty && !dragContext.active &&
+                interactionState == FenceInteractionState::None && !fileMoveCompletionActive &&
+                !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
                 DesktopShellService::ReconcileSuppressedDesktopPaths();
-                EnsureDesktopViewEventHook();
-            } else {
-                SetTimer(
-                    hwnd, DESKTOP_RECONCILE_TIMER_ID, 50, nullptr);
+            } else if (!exitInProgress) {
+                desktopReconcileScheduled = SetTimer(hwnd, DESKTOP_RECONCILE_TIMER_ID, 100, nullptr) != 0;
             }
         } else if (wp == LOGICAL_ICON_SYNC_TIMER_ID) {
+            // A lost raw button-up (for example during device removal) must
+            // not permanently block topology recovery and queued file moves.
+            if (nativeDesktopMouseDown && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+                nativeDesktopMouseDown = false;
+                nativeDesktopMouseMoved = false;
+            }
             // Shell enumeration and icon snapshots can block briefly. Never
             // run them in the middle of a pointer-driven move/resize/drag.
-            if (interactionState == FenceInteractionState::None &&
-                !displayTopologyDirty) {
-                EnsureDesktopViewEventHook();
-                DesktopShellService::ReconcileSuppressedDesktopPaths();
+            if (DesktopSyncAllowed()) {
+                if (auto* cache = fenceManager->GetIconCache()) {
+                    if (cache->DrainCompletedIcons()) {
+                        forceFullRedraw = true;
+                        RequestRedraw();
+                    }
+                }
                 const ULONGLONG now = GetTickCount64();
+                if (!desktopViewEventHook || !desktopLayer.Bound() ||
+                    !IsWindow(watchedDesktopIconWindow) || now - lastDesktopCheck >= 10000) {
+                    EnsureDesktopViewEventHook();
+                    lastDesktopCheck = now;
+                    DesktopShellService::ReconcileSuppressedDesktopPaths();
+                }
                 if (now - lastDesktopLayoutSyncTick >=
                     DESKTOP_LAYOUT_SYNC_MS) {
                     lastDesktopLayoutSyncTick = now;
-                    const auto topology = MonitorService::CaptureTopology();
-                    if (topology.signature.empty() ||
-                        topology.signature != displayTopologySignature) {
+                    // Display notifications handle normal hotplug immediately.
+                    // Bound the fallback enumeration when layout is quiescent.
+                    const bool checkTopology = now - lastTopologyProbe >= 10000;
+                    if (checkTopology) lastTopologyProbe = now;
+                    if (checkTopology) {
+                        const auto topology = MonitorService::CaptureTopology();
+                        if (topology.signature.empty() || topology.signature != displayTopologySignature)
+                            ScheduleDisplayTopologyRefresh();
+                        else
+                            SyncStableDesktopIconLayout(topology);
+                    } else if (displayTopologySnapshot.signature.empty() ||
+                               displayTopologySnapshot.signature != displayTopologySignature) {
                         ScheduleDisplayTopologyRefresh();
                     } else {
-                        SyncStableDesktopIconLayout(topology);
+                        SyncStableDesktopIconLayout(displayTopologySnapshot);
                     }
                 }
             }
@@ -3604,10 +4055,16 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 WAIT_OBJECT_0) {
                 ExecuteCommand(AppCommand::Show);
             }
+        } else if (wp == SURFACE_RETRY_TIMER_ID) {
+            KillTimer(hwnd, SURFACE_RETRY_TIMER_ID);
+            RequestRedraw();
         } else if (wp == CLOCK_TIMER_ID) {
+            if (!fenceManager->IsAllVisible() || displayTopologyDirty ||
+                interactionState != FenceInteractionState::None || GetUpdateRect(hwnd, nullptr, FALSE)) return 0;
             for (const auto& fence : fenceManager->GetAllFencesRef()) {
-                if (fence.kind == FenceKind::Clock) {
-                    RequestRedraw();
+                if (fence.kind == FenceKind::Clock && fence.monitorOnline) {
+                    clockOnlyFrame = true;
+                    InvalidateRect(hwnd, nullptr, FALSE);
                     break;
                 }
             }
@@ -3615,8 +4072,10 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             RefreshDisplayTopology();
         } else if (wp == CAPTURE_START_TIMER_ID) {
             KillTimer(hwnd, CAPTURE_START_TIMER_ID);
+            GdiFlush();
+            DwmFlush();
             SetCursor(LoadCursorW(nullptr, IDC_CROSS));
-            if (screenshotTool) screenshotTool->StartCapture();
+            if (screenshotTool) screenshotTool->StartCapture(directTranslationCapture);
         }
         return 0;
     }
@@ -3701,8 +4160,10 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
-    case WM_DISPLAYCHANGE:
     case WM_DPICHANGED:
+        if (changingSurfaceBounds) return 0;
+        [[fallthrough]];
+    case WM_DISPLAYCHANGE:
         ScheduleDisplayTopologyRefresh(true);
         return 0;
 
@@ -3712,7 +4173,7 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case DBT_CONFIGCHANGED:
         case DBT_DEVICEARRIVAL:
         case DBT_DEVICEREMOVECOMPLETE:
-            ScheduleDisplayTopologyRefresh(true);
+            ScheduleDisplayTopologyRefresh();
             break;
         default:
             break;
@@ -3734,7 +4195,11 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
 
     case WM_TRAY_ICON:
-        if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP) ShowTrayMenu();
+        if (lp == WM_LBUTTONUP) {
+            widgetHost.Send(hwnd, 28);
+        } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+            ShowTrayMenu();
+        }
         return 0;
 
     case WM_DESKTODO_SHOW_POMODORO:
@@ -3749,6 +4214,26 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         ExecuteCommand(AppCommand::NewGameFence);
         return 0;
 
+    case WM_DESKTODO_UNDO_ORGANIZE:
+        UndoOrganization();
+        return 0;
+    case WM_DESKTODO_PREVIEW_ORGANIZE:
+        OrganizeDesktop(true);
+        return 0;
+    case WM_DESKTODO_STORAGE:
+        widgetHost.Send(hwnd, 15);
+        return 0;
+    case WidgetHost::StateChanged:
+        widgetHost.ReadState(static_cast<DWORD>(wp));
+        return 0;
+    case WidgetHost::ApplyLayout:
+        if (!widgetHost.Owns(static_cast<DWORD>(wp)) || exitInProgress || !pendingFileMoves.empty() ||
+            displayTopologyDirty || !fenceManager->RestoreLayout(WidgetHost::NativeLayoutPath())) return 0;
+        RequestRedraw();
+        return 1;
+    case WidgetHost::Relaunch:
+        widgetHost.RequestRestart(static_cast<DWORD>(wp));
+        return 0;
     case WM_DESKTODO_NEW_CLOCK_FENCE:
         ExecuteCommand(AppCommand::NewClockFence);
         return 0;
@@ -3765,21 +4250,50 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         StartScreenshotCaptureSoon();
         return 0;
 
+    case WM_DESKTODO_RELOAD_SCREENSHOT_HOTKEY:
+        return ReloadScreenshotHotkey() ? 1 : 0;
+
     case WM_DESKTODO_SHOW_LAN_TRANSFER:
         if (lanTransferWidget) lanTransferWidget->ShowOrCreate();
         return 0;
 
     case WM_COMMAND: {
+        if (widgetHost.Dispatch(hwnd, LOWORD(wp))) return 0;
         switch (LOWORD(wp)) {
         case 1001: RequestExit(); break;
-        case 3001: fenceManager->RefreshAllFenceItems(); RequestRedraw(); break;
+        case 3001: ExecuteCommand(AppCommand::Refresh); break;
+        case 3020: ShowSettingsDialog(); break;
+        case 3021: PostMessageW(hwnd, WM_DESKTODO_SHOW_POMODORO, 0, 0); break;
+        case 3022: PostMessageW(hwnd, WM_DESKTODO_SHOW_TODO, 0, 0); break;
+        case 3023: ExecuteCommand(AppCommand::NewClockFence); break;
+        case 3024:
+        case 3025:
+            for (auto& f : fenceManager->GetAllFencesRef()) f.locked = LOWORD(wp) == 3024;
+            fenceManager->SaveConfig();
+            RequestRedraw();
+            break;
         case 3002: ExecuteCommand(AppCommand::NewFence); break;
         case 3013: ExecuteCommand(AppCommand::NewGameFence); break;
         case 3003: ExecuteCommand(AppCommand::AutoOrganize); break;
+        case 3014: OrganizeDesktop(true); break;
+        case 3017: ExecuteCommand(AppCommand::MapFolder); break;
+        case 3018: PostMessageW(hwnd, WM_DESKTODO_STORAGE, 0, 0); break;
+        case 3015: UndoOrganization(); break;
         case 3004: ExecuteCommand(AppCommand::ToggleVisibility); break;
         case 3005: ExecuteCommand(AppCommand::ToggleLock); break;
         case 3006: ExecuteCommand(AppCommand::Settings); break;
-        case 3010: ExecuteCommand(AppCommand::Screenshot); break;
+        case 3010: StartScreenshotCaptureSoon(false, true); break;
+        case 3016: {
+            if (MessageBoxW(hwnd, L"将每块屏幕上的桌面文件和快捷方式按列排齐？格子和系统图标保持原位。",
+                    L"分屏排齐", MB_YESNO | MB_DEFBUTTON2) != IDYES) break;
+            auto occupied = widgetHost.Occupied();
+            for (const auto& fence : fenceManager->GetAllFencesRef())
+                if (fence.monitorOnline) occupied.push_back(fence.rect);
+            if (!CanOrganize() || !desktopIconLayoutService ||
+                !desktopIconLayoutService->Compact(displayTopologySnapshot, CollectLogicalMemberPaths(), occupied))
+                MessageBoxW(hwnd, L"无法排齐，请检查桌面是否启用自动排列、屏幕是否稳定或空位是否足够。", L"桌面图标", MB_ICONWARNING);
+            break;
+        }
         case 3012: ExecuteCommand(AppCommand::LanTransfer); break;
         case 3008: ExecuteCommand(AppCommand::BackupLayout); break;
         case 3009: ExecuteCommand(AppCommand::RestoreLayout); break;
@@ -3791,13 +4305,11 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_HOTKEY:
         if (wp == 1001) RequestExit();
-        if (wp == 1002) {
-            fenceManager->RefreshAllFenceItems();
-            RequestRedraw();
-        }
+        if (wp == 1002) ExecuteCommand(AppCommand::Refresh);
         if (wp == 1003) ExecuteCommand(AppCommand::NewFence);
         if (wp == 1004) ExecuteCommand(AppCommand::ToggleLock);
         if (wp == 1005) StartScreenshotCaptureSoon();
+        if (wp == 1006 && !TranslationWindow::HandleQuickHotkey()) StartScreenshotCaptureSoon(true);
         return 0;
 
     case WM_CLOSE:
@@ -3805,6 +4317,10 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        if (showInstanceWait) {
+            UnregisterWaitEx(showInstanceWait, INVALID_HANDLE_VALUE);
+            showInstanceWait = nullptr;
+        }
         PostQuitMessage(0);
         return 0;
 
