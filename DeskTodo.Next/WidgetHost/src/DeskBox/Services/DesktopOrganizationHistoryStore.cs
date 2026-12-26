@@ -8,7 +8,7 @@ namespace DeskBox.FileSafety;
 [JsonSourceGenerationOptions(
     GenerationMode = JsonSourceGenerationMode.Metadata,
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
-    WriteIndented = true)]
+    WriteIndented = false)]
 [JsonSerializable(
     typeof(DesktopOrganizationHistoryData),
     TypeInfoPropertyName = "DesktopOrganizationHistoryData")]

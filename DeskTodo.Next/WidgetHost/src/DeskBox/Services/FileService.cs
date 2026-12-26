@@ -8,7 +8,6 @@ using System.Diagnostics;
 using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using Windows.Storage;
-using System.Collections.Concurrent;
 
 namespace DeskBox.Services;
 
@@ -68,9 +67,10 @@ public sealed partial class FileService
         TimeSpan.FromMilliseconds(1500);
     internal const int MaxShellKindCacheEntries = 4096;
     private readonly LocalizationService? _localizationService;
-    private static readonly ConcurrentDictionary<string, string> s_shellKindCache =
+    private static readonly Dictionary<string, LinkedListNode<(string Path, string Kind)>> s_shellKindCache =
         new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Queue<string> s_shellKindCacheOrder = new();
+    private static readonly LinkedList<(string Path, string Kind)> s_shellKindCacheOrder = new();
+    private static long s_shellKindGeneration;
     private static readonly object s_shellKindCacheGate = new();
     internal sealed record TransferOperation(
         string SourcePath,
@@ -1099,6 +1099,7 @@ public sealed partial class FileService
 
     public async Task<string> GetShellKindAsync(WidgetItem item)
     {
+        long generation = Interlocked.Read(ref s_shellKindGeneration);
         string path = item.IsShortcut && !string.IsNullOrWhiteSpace(item.TargetPath)
             ? item.TargetPath
             : item.Path;
@@ -1118,9 +1119,9 @@ public sealed partial class FileService
             return "folder";
         }
 
-        if (s_shellKindCache.TryGetValue(path, out string? cached))
+        lock (s_shellKindCacheGate)
         {
-            return cached;
+            if (s_shellKindCache.TryGetValue(path, out var cached)) return cached.Value.Kind;
         }
 
         string kind = string.Empty;
@@ -1144,29 +1145,42 @@ public sealed partial class FileService
         }
 
         kind = kind.Trim().ToLowerInvariant();
-        CacheShellKind(path, kind);
+        CacheShellKindIfCurrent(path, kind, generation);
         return kind;
     }
 
-    internal static int ShellKindCacheEntryCount => s_shellKindCache.Count;
+    internal static int ShellKindCacheEntryCount
+    {
+        get { lock (s_shellKindCacheGate) return s_shellKindCache.Count; }
+    }
 
-    internal static void CacheShellKind(string path, string kind)
+    internal static void InvalidateShellKind(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        lock (s_shellKindCacheGate)
+        {
+            Interlocked.Increment(ref s_shellKindGeneration);
+            if (s_shellKindCache.Remove(path, out var node)) s_shellKindCacheOrder.Remove(node);
+        }
+    }
+
+    internal static void CacheShellKind(string path, string kind) =>
+        CacheShellKindIfCurrent(path, kind, Interlocked.Read(ref s_shellKindGeneration));
+
+    private static void CacheShellKindIfCurrent(string path, string kind, long generation)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(kind);
 
         lock (s_shellKindCacheGate)
         {
-            if (!s_shellKindCache.TryAdd(path, kind))
+            // A pending metadata query must not recreate an invalidated entry.
+            if (generation != s_shellKindGeneration || s_shellKindCache.ContainsKey(path)) return;
+            s_shellKindCache.Add(path, s_shellKindCacheOrder.AddLast((path, kind)));
+            if (s_shellKindCache.Count > MaxShellKindCacheEntries)
             {
-                return;
-            }
-
-            s_shellKindCacheOrder.Enqueue(path);
-            while (s_shellKindCache.Count > MaxShellKindCacheEntries &&
-                   s_shellKindCacheOrder.TryDequeue(out string? oldestPath))
-            {
-                s_shellKindCache.TryRemove(oldestPath, out _);
+                s_shellKindCache.Remove(s_shellKindCacheOrder.First!.Value.Path);
+                s_shellKindCacheOrder.RemoveFirst();
             }
         }
     }
@@ -1180,6 +1194,7 @@ public sealed partial class FileService
     {
         lock (s_shellKindCacheGate)
         {
+            Interlocked.Increment(ref s_shellKindGeneration);
             int released = s_shellKindCache.Count;
             s_shellKindCache.Clear();
             s_shellKindCacheOrder.Clear();
@@ -1573,7 +1588,8 @@ public sealed partial class FileService
                         activeSessionLease: transferSession);
                 }
 
-                App.Log($"[FileTransfer] Interactive fast-path routed to managed engine count={operations.Count} move={move}");
+                if (App.IsVerboseLoggingEnabled)
+                    App.Log($"[FileTransfer] Interactive fast-path routed to managed engine count={operations.Count} move={move}");
             }
 
             if (useShellProgress || progress is not null ||

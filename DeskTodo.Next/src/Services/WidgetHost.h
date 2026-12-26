@@ -40,6 +40,7 @@ class WidgetHost {
         const auto executable = Executable();
         std::wstring arguments = L"\"" + executable + L"\" --desktodo-owner=" + pid +
             L" --desktodo-window=" + std::to_wstring(reinterpret_cast<UINT_PTR>(owner)) + L" --startup";
+        if (loginShell) arguments += L" --desktop-shell";
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION process{};
         if (!CreateProcessW(executable.c_str(), arguments.data(), nullptr, nullptr, FALSE, 0,
@@ -52,6 +53,22 @@ class WidgetHost {
         return true;
     }
 public:
+    inline static bool loginShell = false;
+    static void RestoreExplorer() {
+        if (!loginShell || GetShellWindow()) return;
+        wchar_t root[MAX_PATH]{};
+        UINT length = GetWindowsDirectoryW(root, MAX_PATH);
+        if (!length || length >= MAX_PATH) return;
+        const std::wstring exe = std::wstring(root) + L"\\explorer.exe";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE, 0,
+                           nullptr, root, &startup, &process)) {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+            loginShell = false;
+        }
+    }
     static bool Available() {
         const auto folder = std::filesystem::path(Executable()).parent_path();
         if (folder.empty()) return false;
@@ -69,11 +86,17 @@ public:
         if (process_ && pid == GetProcessId(process_)) restartUntil_ = GetTickCount64() + 60000;
     }
     void ResumeIfRequested(HWND owner) {
-        if (!restartUntil_) return;
+        if (!restartUntil_) {
+            if (loginShell && process_ && !Active()) {
+                RestoreExplorer();
+                PostMessageW(owner, WM_CLOSE, 0, 0);
+            }
+            return;
+        }
         if (GetTickCount64() >= restartUntil_) { restartUntil_ = 0; return; }
         if (Active()) return;
         restartUntil_ = 0;
-        Start(owner);
+        if (!Start(owner) && loginShell) PostMessageW(owner, WM_CLOSE, 0, 0);
     }
     static constexpr UINT First = 3100;
     ~WidgetHost() {

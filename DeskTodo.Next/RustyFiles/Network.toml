@@ -1,0 +1,41 @@
+[workspace]
+members = ["crates/rf-core", "crates/rf-nearby"]
+resolver = "3"
+
+[workspace.package]
+version = "1.3.3"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package]
+name = "desk-network"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+strip = "symbols"
+opt-level = 2
+
+[dependencies]
+rf-core = { path = "crates/rf-core" }
+rf-nearby = { path = "crates/rf-nearby" }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Networking_WinInet","Win32_Storage_FileSystem"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+serde_json.workspace = true
+anyhow.workspace = true
+log.workspace = true
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+regex = "1"
+proptest = { version = "1", default-features = false, features = ["std"] }

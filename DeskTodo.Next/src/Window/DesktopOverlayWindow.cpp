@@ -569,12 +569,21 @@ bool DesktopOverlayWindow::Create(HINSTANCE hInst) {
     // reconciliation is cheap enough to run promptly, but is suspended during
     // direct manipulation so Shell COM never stalls a fence drag.
     SetTimer(hwnd, LOGICAL_ICON_SYNC_TIMER_ID, 750, nullptr);
-    SetTimer(hwnd, CLOCK_TIMER_ID, 1000, nullptr);
     const std::wstring showEventName = AppCommand::ShowEventName();
     showRunningInstanceEvent = OpenEventW(
         SYNCHRONIZE, FALSE, showEventName.c_str());
     if (showRunningInstanceEvent) {
-        SetTimer(hwnd, SHOW_INSTANCE_TIMER_ID, 350, nullptr);
+        // The event is auto-reset. Marshal back to the overlay thread and
+        // fall back to polling only if the thread-pool wait is unavailable.
+        HANDLE registration = nullptr;
+        if (RegisterWaitForSingleObject(&registration, showRunningInstanceEvent,
+                [](PVOID context, BOOLEAN) {
+                    PostMessageW(static_cast<HWND>(context), WM_DESKTODO_ASYNC_SHOW, 0, 0);
+                }, hwnd, INFINITE, WT_EXECUTEDEFAULT)) {
+            showInstanceWait = registration;
+        } else {
+            SetTimer(hwnd, SHOW_INSTANCE_TIMER_ID, 350, nullptr);
+        }
     }
 
     return true;
@@ -612,12 +621,17 @@ void DesktopOverlayWindow::Destroy() {
     KillTimer(hwnd, LOGICAL_ICON_SYNC_TIMER_ID);
     KillTimer(hwnd, DESKTOP_LAYER_TIMER_ID);
     KillTimer(hwnd, CLOCK_TIMER_ID);
+    clockTimerActive = false;
     KillTimer(hwnd, SURFACE_RETRY_TIMER_ID);
     KillTimer(hwnd, CAPTURE_START_TIMER_ID);
     KillTimer(hwnd, DISPLAY_TOPOLOGY_TIMER_ID);
     KillTimer(hwnd, INTERACTIVE_REDRAW_TIMER_ID);
     KillTimer(hwnd, DESKTOP_RECONCILE_TIMER_ID);
     KillTimer(hwnd, SHOW_INSTANCE_TIMER_ID);
+    if (showInstanceWait) {
+        UnregisterWaitEx(showInstanceWait, INVALID_HANDLE_VALUE);
+        showInstanceWait = nullptr;
+    }
     if (showRunningInstanceEvent) {
         CloseHandle(showRunningInstanceEvent);
         showRunningInstanceEvent = nullptr;
@@ -1526,11 +1540,25 @@ void DesktopOverlayWindow::Render() {
     if (!hwnd) return;
     // DWM retains our transparent upload. With only WinUI widgets there is
     // no reason to keep a virtual-desktop-sized CPU and D2D surface resident.
-    const bool empty = fenceManager->GetAllFencesRef().empty() &&
+    const auto& fences = fenceManager->GetAllFencesRef();
+    // Creation, visibility changes and topology recovery all request a frame.
+    // No clock wakeups are needed with only WinUI widgets or offline clocks.
+    if (!clockOnlyFrame && interactionState == FenceInteractionState::None) {
+        const bool needClock = fenceManager->IsAllVisible() &&
+            std::any_of(fences.begin(), fences.end(), [](const Fence& fence) {
+                return fence.kind == FenceKind::Clock && fence.monitorOnline;
+            });
+        if (needClock && !clockTimerActive)
+            clockTimerActive = SetTimer(hwnd, CLOCK_TIMER_ID, 1000, nullptr) != 0;
+        else if (!needClock && clockTimerActive) {
+            KillTimer(hwnd, CLOCK_TIMER_ID);
+            clockTimerActive = false;
+        }
+    }
+    const bool empty = fences.empty() &&
         interactionState == FenceInteractionState::None && !dragContext.active;
     if (!memBitmap && empty && backbufferHasCompleteFrame && !forceFullRedraw &&
         !topologyFramePending && !displayTopologyDirty) return;
-    const auto& fences = fenceManager->GetAllFencesRef();
     const bool manipulating = interactionState == FenceInteractionState::MovingFence ||
         interactionState == FenceInteractionState::ResizingFence ||
         interactionState == FenceInteractionState::DraggingItem;
@@ -4007,12 +4035,17 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                     // Bound the fallback enumeration when layout is quiescent.
                     const bool checkTopology = now - lastTopologyProbe >= 10000;
                     if (checkTopology) lastTopologyProbe = now;
-                    const auto topology = checkTopology ? MonitorService::CaptureTopology() : displayTopologySnapshot;
-                    if (topology.signature.empty() ||
-                        topology.signature != displayTopologySignature) {
+                    if (checkTopology) {
+                        const auto topology = MonitorService::CaptureTopology();
+                        if (topology.signature.empty() || topology.signature != displayTopologySignature)
+                            ScheduleDisplayTopologyRefresh();
+                        else
+                            SyncStableDesktopIconLayout(topology);
+                    } else if (displayTopologySnapshot.signature.empty() ||
+                               displayTopologySnapshot.signature != displayTopologySignature) {
                         ScheduleDisplayTopologyRefresh();
                     } else {
-                        SyncStableDesktopIconLayout(topology);
+                        SyncStableDesktopIconLayout(displayTopologySnapshot);
                     }
                 }
             }
@@ -4284,6 +4317,10 @@ LRESULT DesktopOverlayWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        if (showInstanceWait) {
+            UnregisterWaitEx(showInstanceWait, INVALID_HANDLE_VALUE);
+            showInstanceWait = nullptr;
+        }
         PostQuitMessage(0);
         return 0;
 

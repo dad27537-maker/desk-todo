@@ -16,9 +16,27 @@ DeskTodo 使用 [DeskBox](DeskTodo.Next/WidgetHost) 的 WinUI 3 文件格子、�
 
 托盘左键切换格子，右键打开菜单。**整理桌面**可预览并逐项选择，**一键整理桌面**确认后按当前规则执行。文件夹默认不自动收纳，配置文件夹规则后才参与匹配。
 
+## 文件管理
+
+从托盘右键选择 **文件管理**，或在格子空白处、子文件夹上右键选择 **在文件管理中打开**。双栏窗口使用现有 WinUI 进程，按需调用 [RustyFiles v1.3.3](https://github.com/gelenmedya/rustyfiles/releases/tag/v1.3.3) 的 Rust 文件引擎。
+
+- 左栏从桌面或指定格子开始，右栏从收纳目录开始。地址栏旁的文件夹按钮可切换到已有格子、个人目录和驱动器。更多菜单可将当前目录映射为桌面格子。
+- 在一栏选择文件或文件夹，点击 **复制** 或 **移动**，确认另一栏的目标路径。更多菜单支持新建文件夹、重命名和删除。操作会改变磁盘内容，删除时请留意系统对不支持回收站的驱动器的提示。
+- 双击 ZIP、RAR、7z、TAR、ISO 等浏览，选包或包内项目后使用 **解压到另一栏**。未选中包内项目时解压整个包。支持密码输入、分卷和包内编辑，RAR 只读和解压。
+- **更多 → 文件工具** 可批量改名、按规则整理、撤销重做、创建副本或粘贴为新文件。**Shift+F2** 比较两栏。更多菜单还提供空间分析、查重、转换格式、收藏、标签、暂存、照片视图和预览窗格。
+- **标签与会话** 可固定、命名标签，保存并恢复多标签双栏目录。**F3 / 全盘** 搜索本地固定盘文件名，支持 `*` 和 `?`，每盘最多显示 200 项。首次逐盘建索引，后续优先按 NTFS 变更日志更新。
+- 双栏本地复制支持限速、暂停、继续和校验。同名冲突、网络路径或特殊介质等情形沿用系统传输。**更多 → 网络与传输** 提供 HTTPS 下载队列、FTP/SFTP 连接和 Ferry 附近传输。原有局域网快传、格子和多屏功能继续使用原入口。
+- 按住 **Shift** 点击列头追加排序条件。可按类型分组选择文件。空间分析完成后可在树图上选中目录，或在原列表按已计算的文件夹大小排序。
+- **更多 → 桌面与插件** 支持从保留的文件夹重建格子，包含系统托盘、通知中心和家庭版兼容预设。可分别启用文件夹和驱动器接管、Win+E、全局 DirectLook、多屏 Dock、任务栏模式和兼容的第三方打开与保存对话框，也可以管理插件和主题。系统级选项默认关闭。切换版本或删除原目录前，先关闭接管并正常退出。Windows 登录 Shell 菜单可导出部署与恢复配置，家庭版保留 Explorer。通知中心可清除已读记录。第三方文件名框中按 Enter 使用左栏，按 Esc 返回原应用。详见[部署和恢复](docs/rustyfiles-integration.md#登录-shell-的部署和恢复)。
+- **更多 → 视图与预览** 可选择 Git 状态列、下级分栏、纵向列表或照片墙。Git 在可信目录确认后按需运行，按 F5 更新。
+- 文件工具全部从 DeskTodo 的 WinUI 窗口进入。网络和转换按需启动后台进程，不打开 RustyFiles 独立窗口。配置和索引位于 `%LOCALAPPDATA%\DeskTodo.Next\Widgets\DeskTodo.Next\RustyFiles`。详见[功能范围与验证方法](docs/rustyfiles-integration.md)。
+- **Ctrl+T / Ctrl+W** 新建或关闭标签，**F6** 切换双栏，**Ctrl+L** 输入地址，**Ctrl+F** 筛选，**F5** 刷新，**Backspace** 返回上级。选中一个项目按 **空格** 看预览，支持本地图片、文本片段、PDF 首页等格式。
+
 ## 构建
 
-执行 `./build-managed.ps1` 可生成 `DeskTodo.Next/build-fusion/Release`，需要 Visual Studio C++、Windows SDK、CMake、.NET SDK 10.0.404 或同补丁系列后续版本、Rust MSVC 工具链和 PowerShell。普通 `./build.ps1` 也会发布所需格子界面。仅编译 C++ 可用 `-NativeOnly`。当前未签名目录版不安装 Shell 扩展或注册 MSIX。源文件说明和许可证见 [DeskBox 声明](DeskTodo.Next/third_party/DeskBox/NOTICE.txt) 和 [GPL v3](DeskTodo.Next/third_party/DeskBox/LICENSE)。
+使用 PowerShell 7 执行 `./build-managed.ps1` 可编译到 `D:\DeskTodo-Tests\build\Release`。编译中间文件和测试数据均放在 D 盘独立临时目录，脚本退出时自动清理。D 盘不可用时脚本会停止。首次构建需要联网下载并核验 RustyFiles 源码、Windows 便携包和依赖。请保留完整的 `Widgets/RustyFiles` 目录。[RustyFiles MIT 许可证](DeskTodo.Next/RustyFiles/LICENSE.rustyfiles)。
+
+执行 `./build-managed.ps1` 可生成 `D:\DeskTodo-Tests\build\Release`，需要 Visual Studio C++、Windows SDK、CMake、.NET SDK 10.0.404 或同补丁系列后续版本、Rust MSVC 工具链和 PowerShell。普通 `./build.ps1` 也会发布所需格子界面。仅编译 C++ 可用 `-NativeOnly`。当前未签名目录版不安装 Shell 扩展或注册 MSIX。源文件说明和许可证见 [DeskBox 声明](DeskTodo.Next/third_party/DeskBox/NOTICE.txt) 和 [GPL v3](DeskTodo.Next/third_party/DeskBox/LICENSE)。
 
 ## 2026-11-23 截图翻译更新
 

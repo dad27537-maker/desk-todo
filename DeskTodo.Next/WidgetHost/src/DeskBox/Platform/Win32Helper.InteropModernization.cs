@@ -221,6 +221,13 @@ public static partial class Win32Helper
         UIntPtr wParam,
         IntPtr lParam);
 
+    [LibraryImport("kernel32.dll", EntryPoint = "GetProcessHandleCount")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetProcessHandleCount(IntPtr process, out uint count);
+
+    internal static int CurrentProcessHandleCount() =>
+        GetProcessHandleCount(GetCurrentProcess(), out uint count) ? (int)count : 0;
+
     [LibraryImport("kernel32.dll", EntryPoint = "GetCurrentProcess")]
     private static partial IntPtr GetCurrentProcess();
 

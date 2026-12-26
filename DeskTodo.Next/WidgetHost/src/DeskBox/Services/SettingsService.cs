@@ -2104,12 +2104,14 @@ settings.FocusClickedWidgetOnRaise = false;
     /// </summary>
     private Task WriteLayoutTempFileAsync(string tempPath) => Task.Run(() =>
     {
+        // JsonSerializer already buffers UTF-8 output. Avoid allocating a
+        // second 64 KiB buffer on every file import/layout commit.
         using var stream = new FileStream(
             tempPath,
             FileMode.Create,
             FileAccess.Write,
             FileShare.None,
-            bufferSize: 64 * 1024);
+            bufferSize: 1);
         lock (_lock)
         {
             JsonSerializer.Serialize(

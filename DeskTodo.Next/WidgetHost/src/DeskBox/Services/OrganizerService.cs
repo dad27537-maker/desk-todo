@@ -1192,9 +1192,10 @@ public sealed class OrganizerService
 
             return map;
         });
-        App.Log(
-            $"[OrganizerPerf] receiptCount={results.Count} " +
-            $"receiptMs={stopwatch.ElapsedMilliseconds}");
+        if (App.IsVerboseLoggingEnabled || stopwatch.ElapsedMilliseconds >= 100)
+            App.Log(
+                $"[OrganizerPerf] receiptCount={results.Count} " +
+                $"receiptMs={stopwatch.ElapsedMilliseconds}");
         return new UndoReceiptBatch(receipts);
     }
 

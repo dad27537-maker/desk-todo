@@ -52,6 +52,14 @@ public sealed partial class ContentWidgetWindow
     private long _nativeFileDropPointerGeneration;
     private PendingNativeDragPointerFrame? _pendingNativeDragPointerFrame;
     private readonly HoverVolumeCache _hoverVolume = new();
+    // Only remember empty pixels within the current UI turn. Neither a
+    // WidgetItem nor a COM/XAML object is retained by the hit test cache.
+    private (int X, int Y)[]? _emptyDragPoints;
+    private int _emptyDragCount;
+    private long _emptyDragStart;
+    private bool _emptyDragResetQueued;
+    private sealed record ShellMessageCache(string Format, string Message);
+    private volatile ShellMessageCache? _lastShellMessage;
     private int _nativeDragPointerUiQueued;
     private string[] _cachedNativeDropPathHints = [];
     private IReadOnlyList<string>? _cachedNativeDropSourceRef;
@@ -447,8 +455,14 @@ public sealed partial class ContentWidgetWindow
             return null;
         }
 
-        string message = ToShellDropDescriptionMessage(
-            App.Current.LocalizationService.T(localizationKey));
+        string format = App.Current.LocalizationService.T(localizationKey);
+        var cached = _lastShellMessage;
+        if (cached is null || !string.Equals(cached.Format, format, StringComparison.Ordinal))
+        {
+            cached = new ShellMessageCache(format, ToShellDropDescriptionMessage(format));
+            _lastShellMessage = cached;
+        }
+        string message = cached.Message;
         if (effect == NativeDropEffectPolicy.Link &&
             !message.Contains("%1", StringComparison.Ordinal))
         {
@@ -868,6 +882,7 @@ public sealed partial class ContentWidgetWindow
         int screenY,
         bool hasFileData)
     {
+        System.Threading.Volatile.Write(ref _emptyDragCount, 0);
         bool hasTextData = _nativeFileDropTargets.Values.Any(static target => target.HasTextData);
         if (hasFileData || hasTextData)
         {
@@ -919,6 +934,7 @@ public sealed partial class ContentWidgetWindow
         _cachedNativeDropSourceRef = null;
         _cachedNativeDropPathHints = [];
         _hoverVolume.Clear();
+        System.Threading.Volatile.Write(ref _emptyDragCount, 0);
     }
 
     private void NativeFileDropTarget_DragLeaveEvent()
@@ -1017,7 +1033,8 @@ public sealed partial class ContentWidgetWindow
             hasFileData,
             pathHints,
             out WidgetItem? nativeTarget,
-            out WidgetItem? launchTarget);
+            out WidgetItem? launchTarget,
+            hover: true);
         _nativeFileDropItemTarget = nativeTarget;
         _nativeFileDropLaunchTarget = launchTarget;
         file.ObserveNativeDragPointer(
@@ -1029,13 +1046,49 @@ public sealed partial class ContentWidgetWindow
             _nativeFileDropLaunchTarget);
     }
 
+    private void ResetEmptyDragPoints()
+    {
+        _emptyDragCount = 0;
+        _emptyDragResetQueued = false;
+    }
+
+    private WidgetItem? HitTestFileHover(int x, int y)
+    {
+        int count = System.Threading.Volatile.Read(ref _emptyDragCount);
+        if (count != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_emptyDragStart) >= TimeSpan.FromMilliseconds(8))
+            count = _emptyDragCount = 0;
+        for (int i = 0; i < count; i++)
+            if (_emptyDragPoints![i] == (x, y)) return null;
+
+        var hit = FindNativeDropDataContext<WidgetItem>(x, y);
+        if (hit != null)
+        {
+            _emptyDragCount = 0;
+            return hit;
+        }
+        if (!_emptyDragResetQueued)
+        {
+            if (!DispatcherQueue.TryEnqueue(ResetEmptyDragPoints)) return null;
+            _emptyDragResetQueued = true;
+        }
+        _emptyDragPoints ??= new (int, int)[8];
+        if (count == 0) _emptyDragStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (count < _emptyDragPoints.Length)
+        {
+            _emptyDragPoints[count] = (x, y);
+            _emptyDragCount = count + 1;
+        }
+        return null;
+    }
+
     private void ComputeNativeDropTargetsOnUiThread(
         int screenX,
         int screenY,
         bool hasFileData,
         IReadOnlyList<string>? pathHints,
         out WidgetItem? nativeTarget,
-        out WidgetItem? launchTarget)
+        out WidgetItem? launchTarget,
+        bool hover = false)
     {
         ActiveDeskBoxDragRegistry.MatchedDragEntry selfMatch = default;
         bool isSelfDrag = hasFileData &&
@@ -1061,9 +1114,9 @@ public sealed partial class ContentWidgetWindow
 
         WidgetItem? hitItem = hasFileData &&
             CurrentContent is FileWidgetContentAdapter
-                ? FindNativeDropDataContext<WidgetItem>(
-                    screenX,
-                    screenY)
+                ? (hover && !isSelfDrag && !WidgetShellControl.HasWidgetGroup
+                    ? HitTestFileHover(screenX, screenY)
+                    : FindNativeDropDataContext<WidgetItem>(screenX, screenY))
                 : null;
         ItemDropBehavior hitBehavior = hitItem is { } hit
             ? ItemDropBehaviorPolicy.Resolve(hit)
@@ -1235,7 +1288,8 @@ public sealed partial class ContentWidgetWindow
             // File-bearing drags freeze the group tab strip wherever they are
             // in the window: entering the strip already frozen skips the
             // one-frame widen TabView reserves on its DragEnter.
-            bool hasTextData = _nativeFileDropTargets.Values.Any(static target => target.HasTextData);
+            System.Threading.Volatile.Write(ref _emptyDragCount, 0);
+        bool hasTextData = _nativeFileDropTargets.Values.Any(static target => target.HasTextData);
             WidgetShellControl.SetGroupTabFileDragActive(hasFileData || hasTextData);
             if (CurrentContent is CustomWidgetContentAdapter customHover)
             {
@@ -1773,11 +1827,12 @@ public sealed partial class ContentWidgetWindow
                                 ? FileDropIntent.Move
                                 : FileDropIntent.None)
                             : null;
-        App.Log(
-            $"[DropDiagnostic] content id={_config.Id} stage=NativeDropIntent " +
-            $"count={args.Paths.Count} temporary={args.ContainsTemporaryFiles} " +
-            $"shortcut={args.ShortcutRequested} rightButton={args.RightButtonDrag} " +
-            $"effect={args.FeedbackEffect}");
+        if (App.IsVerboseLoggingEnabled || args.ContainsTemporaryFiles || args.ShortcutRequested || args.RightButtonDrag)
+            App.Log(
+                $"[DropDiagnostic] content id={_config.Id} stage=NativeDropIntent " +
+                $"count={args.Paths.Count} temporary={args.ContainsTemporaryFiles} " +
+                $"shortcut={args.ShortcutRequested} rightButton={args.RightButtonDrag} " +
+                $"effect={args.FeedbackEffect}");
 
         RefreshNativeDropTargetsAtPointIfOnUiThread(
             args.ScreenX,

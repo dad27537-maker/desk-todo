@@ -1630,6 +1630,8 @@ IsHideAnimationRunning = true;
         RecordHideStage("complete", started);
     }
 
+    internal bool CloseRequestedByManager { get; private set; }
+
     public void CloseWindow()
     {
         if (!DispatcherQueue.HasThreadAccess)
@@ -1643,6 +1645,7 @@ IsHideAnimationRunning = true;
             return;
         }
 
+        CloseRequestedByManager = true;
         IsClosing = true;
         InvalidateWindowInteractions();
         TrayAnimation.RevealWindowForTrayShow();

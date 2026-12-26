@@ -119,7 +119,8 @@ public sealed partial class FileSurfaceContent :
     private WidgetItem? _internalLaunchHoverItem;
     private Border? _internalLaunchHoverBorder;
     // Timing-protocol watchdog state (see NoteImportStartedForProtocol).
-    private DateTimeOffset? _lastImportStartedAt;
+    private long _lastImportStartTick;
+    private string? _lastImportEntry;
     // Skip count reported by the most recent ImportDroppedFilesAsync call
     // (see WidgetViewModel.LastImportSkippedUndisplayableCount). Outer
     // success toasts consult it to avoid claiming moved files that were
@@ -163,8 +164,9 @@ public sealed partial class FileSurfaceContent :
     private bool _dropContentOpacityRestored;
     private bool _dragPayloadSessionActive;
     private string[] _externalDropPathHints = [];
-    private long _nativePreviewTimestamp;
+    private long _nativePreviewTimestamp, _nativeScrollSetupTimestamp;
     private bool _nativePreviewQueued;
+    private Windows.Foundation.Point? _previewRootOrigin;
     private (int X, int Y)? _pendingNativePreview;
     private int _externalDropInsertionIndex = -1;
     private Windows.Foundation.Point _externalDropLastPosition;
@@ -1282,8 +1284,12 @@ public sealed partial class FileSurfaceContent :
         // and a handler on the items control never fires. Wire them onto each
         // container; unsubscribe first so a recycled container cannot end up
         // double-subscribed.
+        // Recycled cells should not retain the surface's drag handlers.
+        // An in-flight source still needs DropCompleted even if scrolled out.
+        if (args.InRecycleQueue && _activeDragSessionId is not null) return;
         args.ItemContainer.DragStarting -= Items_DragStarting;
         args.ItemContainer.DropCompleted -= Items_DropCompleted;
+        if (args.InRecycleQueue) return;
         args.ItemContainer.DragStarting += Items_DragStarting;
         args.ItemContainer.DropCompleted += Items_DropCompleted;
     }
@@ -4996,6 +5002,13 @@ public sealed partial class FileSurfaceContent :
         WidgetItem? nativeTarget = null,
         WidgetItem? launchTarget = null)
     {
+        // TransformToVisual creates a native transform object. Reuse only its
+        // numeric offset for successive empty-surface previews queued in the
+        // same UI turn. Always read the current window position, DPI and size.
+        if (!_nativePreviewQueued || _pendingNativePreview is null || nativeTarget != null ||
+            launchTarget != null || _nativePreviewTimestamp == 0 ||
+            Stopwatch.GetElapsedTime(_nativePreviewTimestamp) >= TimeSpan.FromMilliseconds(8))
+            _previewRootOrigin = null;
         _pendingNativePreview = null;
         if (_isDisposed)
         {
@@ -5009,7 +5022,10 @@ public sealed partial class FileSurfaceContent :
         }
 
         // An inline path is in the shell's title, outside Root.
-        if (TryResolveFolderNavigationDropTarget(screenX, screenY, out var navButton) is { } navTarget)
+        // Both OLE and elevated-pointer callers already resolved navigation.
+        // Only a navigation hit needs the button for spring-back.
+        if (nativeTarget is DeskBox.Services.FolderNavigationDrop &&
+            TryResolveFolderNavigationDropTarget(screenX, screenY, out var navButton) is { } navTarget)
         {
             CancelStackSpringLoadTimer();
             ClearFolderDropTarget();
@@ -5026,13 +5042,20 @@ public sealed partial class FileSurfaceContent :
             return;
         }
 
-        if (!IsScreenPointInsideElement(Root, screenX, screenY))
+        if (!TryGetScreenPointInElement(Root, _hostWindowHandle, screenX, screenY, out _, ref _previewRootOrigin))
         {
             ClearDragSessionVisualState();
             return;
         }
 
-        BeginSurfaceDragAutoScroll();
+        // Edge scrolling reads the live pointer on its own timer. Only coalesce
+        // redundant ScrollViewer lookups, never target selection or navigation.
+        if (_nativeScrollSetupTimestamp == 0 ||
+            Stopwatch.GetElapsedTime(_nativeScrollSetupTimestamp) >= TimeSpan.FromMilliseconds(8))
+        {
+            BeginSurfaceDragAutoScroll();
+            _nativeScrollSetupTimestamp = Stopwatch.GetTimestamp();
+        }
         CancelFolderNavigationSpringBack();
 
         if (pathHints is not null)
@@ -5189,10 +5212,22 @@ public sealed partial class FileSurfaceContent :
         int screenY,
         out Windows.Foundation.Point point)
     {
+        Windows.Foundation.Point? origin = null;
+        return TryGetScreenPointInElement(element, windowHandle, screenX, screenY, out point, ref origin);
+    }
+
+    private static bool TryGetScreenPointInElement(
+        FrameworkElement element,
+        IntPtr windowHandle,
+        int screenX,
+        int screenY,
+        out Windows.Foundation.Point point,
+        ref Windows.Foundation.Point? origin)
+    {
         point = default;
         if (windowHandle == IntPtr.Zero ||
             element.Visibility != Visibility.Visible ||
-            element.XamlRoot is null ||
+            element.XamlRoot is not { } root ||
             element.ActualWidth <= 0 ||
             element.ActualHeight <= 0)
         {
@@ -5211,9 +5246,10 @@ public sealed partial class FileSurfaceContent :
 
         try
         {
-            Windows.Foundation.Point topLeft = element.TransformToVisual(null)
+            Windows.Foundation.Point topLeft = origin ?? element.TransformToVisual(null)
                 .TransformPoint(new Windows.Foundation.Point(0, 0));
-            double scale = element.XamlRoot.RasterizationScale;
+            origin = topLeft;
+            double scale = root.RasterizationScale;
             if (scale <= 0)
             {
                 scale = 1;
@@ -5814,30 +5850,32 @@ public sealed partial class FileSurfaceContent :
     }
 
     /// <summary>
+    /// Log possible double delivery through native and routed drop callbacks.
+    /// This diagnostic never blocks an import.
+    /// </summary>
+    private void NoteImportStartedForProtocol(string entry)
+    {
+        // Distinct OLE gestures can legitimately arrive faster than this.
+        // The watchdog is for a native/routed double delivery of one drop.
+        long now = Environment.TickCount64;
+        long interval = now - _lastImportStartTick;
+        if (_lastImportEntry is not null && _lastImportEntry != entry && interval is >= 0 and < 1500)
+        {
+            App.Log(
+                $"[DragProtocol] double-import suspected widget={WidgetId} " +
+                $"entry={entry} intervalMs={interval}");
+        }
+
+        _lastImportEntry = entry;
+        _lastImportStartTick = now;
+    }
+
+    /// <summary>
     /// Imports a file payload received by the owning surface window's native
     /// drag-drop bridge. Grouped file content has no HWND of its own, so this
     /// mirrors the regular surface import pipeline after the host extracts the
     /// native OLE or WM_DROPFILES payload.
     /// </summary>
-    /// <summary>
-    /// Timing-protocol watchdog: the native and routed import entries share a
-    /// freshness window, so two starts within a drag-length interval mean the
-    /// reconciliation failed somewhere. Detection only - never blocks.
-    /// </summary>
-    private void NoteImportStartedForProtocol(string entry)
-    {
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        if (_lastImportStartedAt is { } previous &&
-            now - previous < TimeSpan.FromMilliseconds(1500))
-        {
-            App.Log(
-                $"[DragProtocol] double-import suspected widget={WidgetId} " +
-                $"entry={entry} intervalMs={(now - previous).TotalMilliseconds:F0}");
-        }
-
-        _lastImportStartedAt = now;
-    }
-
     internal async Task<bool> ImportNativeDroppedFilesAsync(
         IReadOnlyList<string> paths,
         bool containsTemporaryFiles,
@@ -6157,10 +6195,11 @@ public sealed partial class FileSurfaceContent :
 
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         string importId = Guid.NewGuid().ToString("N")[..8];
-        App.Log(
-            $"[Import] Native import start id={importId} widget={WidgetId} " +
-            $"count={droppedFiles.Count} move={moveWhenMapped == true} " +
-            $"owner=0x{_hostWindowHandle.ToInt64():X}");
+        if (App.IsVerboseLoggingEnabled)
+            App.Log(
+                $"[Import] Native import start id={importId} widget={WidgetId} " +
+                $"count={droppedFiles.Count} move={moveWhenMapped == true} " +
+                $"owner=0x{_hostWindowHandle.ToInt64():X}");
         try
         {
             IReadOnlyList<string> movedSourcePaths = await ImportDroppedFilesAsync(
@@ -6232,9 +6271,10 @@ public sealed partial class FileSurfaceContent :
         }
         finally
         {
-            App.Log(
-                $"[Import] Native import finalized id={importId} widget={WidgetId} " +
-                $"elapsedMs={stopwatch.ElapsedMilliseconds}");
+            if (App.IsVerboseLoggingEnabled)
+                App.Log(
+                    $"[Import] Native import finalized id={importId} widget={WidgetId} " +
+                    $"elapsedMs={stopwatch.ElapsedMilliseconds}");
             // Partial, refused and cancelled imports can skip the receipt.
             // They still allocate temporary transfer objects.
             if (!_isDisposed && !App.IsShuttingDown) App.Current?.TransferCompleted();
@@ -6597,6 +6637,7 @@ public sealed partial class FileSurfaceContent :
 
     private void ResetExternalDropPreview()
     {
+        _nativeScrollSetupTimestamp = 0;
         _nativePreviewTimestamp = 0;
         ClearExternalDropPreviewPlacement();
         HideStackPopoverReorderIndicator();

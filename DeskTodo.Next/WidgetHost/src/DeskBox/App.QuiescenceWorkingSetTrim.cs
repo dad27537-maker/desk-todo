@@ -52,6 +52,7 @@ public partial class App
     private DispatcherQueueTimer? _quiescenceWorkingSetTrimTimer;
     private DispatcherQueueTimer? _postStartupMemorySettleTimer;
     private int _postStartupMemorySettleAttempts;
+    private long _startupSettleDue;
     private int _noThumbnailLedgerPrewarmClaimed;
     private int _quiescenceWorkingSetTrimRunning;
 
@@ -226,6 +227,7 @@ public partial class App
         }
 
         _postStartupMemorySettleAttempts = 0;
+        _startupSettleDue = Environment.TickCount64 + (long)PostStartupMemorySettleDelay.TotalMilliseconds;
         _postStartupMemorySettleTimer.Start();
     }
 
@@ -293,8 +295,7 @@ public partial class App
                 "post-startup-settle",
                 bypassCooldown: true,
                 updateCooldown: false);
-            if (result.Executed && result.PrivateAfterBytes > 0)
-                Interlocked.Exchange(ref _settledPrivateBytes, result.PrivateAfterBytes);
+            RecordSettledMemory(result);
             bool workingSetTrimmed = false;
             long workingSetAfter = Environment.WorkingSet;
             if (result.Executed &&
@@ -648,6 +649,15 @@ public partial class App
             static () => Environment.WorkingSet);
         if (decision.ShouldTrim)
         {
+            // Avoid evicting pages immediately before startup GC walks the heap.
+            // If the settle pass is deferred or skips trimming, recheck as usual.
+            long untilSettle = _startupSettleDue - Environment.TickCount64;
+            if (_postStartupMemorySettleTimer != null && untilSettle is >= 0 and <= 4000)
+            {
+                sender.Interval = TimeSpan.FromMilliseconds(untilSettle + 1000);
+                sender.Start();
+                return;
+            }
             SafeFireAndForget(() => RunQuiescenceWorkingSetTrimAsync(decision));
             return;
         }

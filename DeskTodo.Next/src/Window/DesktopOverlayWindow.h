@@ -160,6 +160,7 @@ private:
     HWND watchedDesktopIconWindow = nullptr;
     bool desktopViewReplaced = false;
     HANDLE showRunningInstanceEvent = nullptr;
+    HANDLE showInstanceWait = nullptr;
 
     HDC memDC = nullptr;
     HBITMAP memBitmap = nullptr;
@@ -182,6 +183,7 @@ private:
     bool desktopReconcileScheduled = false;
     bool desktopViewDirty = true;
     bool clockOnlyFrame = false;
+    bool clockTimerActive = false;
     ULONGLONG lastDesktopCheck = 0;
     ULONGLONG lastTopologyProbe = 0;
     bool slowLayerTimer = false;

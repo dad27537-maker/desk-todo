@@ -218,12 +218,7 @@ public partial class WidgetViewModel
     internal IEnumerable<WidgetItem> ResolveShellKindHydrationItems(
         IEnumerable<WidgetItem> fallbackUniverse)
     {
-        if (UsesStackProjection &&
-            _settingsService.Settings.FileWidget.FileStackAutoStacking &&
-            string.Equals(
-                FileStackGroupBy,
-                Services.SettingsService.FileStackGroupByKind,
-                StringComparison.Ordinal))
+        if (NeedsShellKinds)
         {
             return fallbackUniverse.Where(item => !item.IsFolder);
         }
@@ -620,20 +615,58 @@ public partial class WidgetViewModel
         int visibleItemCount)
     {
         int targetCount = Math.Min(renderTarget, visibleItemCount);
-        var desired = new List<WidgetItem>(targetCount);
-        int collected = 0;
-        foreach (WidgetItem item in visibleItems)
+        // The live collections usually already match. Avoid allocating a
+        // snapshot on the follow-up notification from the directory watcher.
+        if (visibleItems is IReadOnlyList<WidgetItem> source &&
+            renderedItems.Count == targetCount && source.Count >= targetCount)
         {
-            if (collected >= targetCount)
-            {
-                break;
-            }
-
-            desired.Add(item);
-            collected++;
+            int same = 0;
+            while (same < targetCount && ReferenceEquals(source[same], renderedItems[same])) same++;
+            if (same == targetCount) return;
         }
 
-        for (int targetIndex = 0; targetIndex < desired.Count; targetIndex++)
+        var desired = new List<WidgetItem>(targetCount);
+        foreach (WidgetItem item in visibleItems)
+        {
+            if (desired.Count == targetCount) break;
+            desired.Add(item);
+        }
+        ReconcileProjectedItems(renderedItems, desired);
+    }
+
+    private static void ReconcileProjectedItems(
+        ObservableCollection<WidgetItem> renderedItems,
+        IReadOnlyList<WidgetItem> desired)
+    {
+        int start = 0;
+        int common = Math.Min(renderedItems.Count, desired.Count);
+        while (start < common && ReferenceEquals(renderedItems[start], desired[start])) start++;
+
+        // Evict departed rows before moving retained ones. Otherwise removing
+        // the first file emits a Move for every survivor and recycles their
+        // WinUI containers. An insertion or deletion of one contiguous block
+        // only needs the actual insertions/deletions.
+        if (start < common)
+        {
+            int suffix = 0;
+            while (suffix < common - start &&
+                ReferenceEquals(renderedItems[renderedItems.Count - 1 - suffix], desired[desired.Count - 1 - suffix]))
+                suffix++;
+            if (start + suffix == common)
+            {
+                for (int i = renderedItems.Count - suffix - 1; i >= start; i--) renderedItems.RemoveAt(i);
+                for (int i = start; i < desired.Count - suffix; i++) renderedItems.Insert(i, desired[i]);
+                return;
+            }
+
+            // Also handle a full render budget where the next file enters
+            // the visible prefix as the first file leaves.
+            var retained = new HashSet<WidgetItem>(desired, ReferenceEqualityComparer.Instance);
+            for (int i = renderedItems.Count - 1 - suffix; i >= start; i--)
+                if (!retained.Contains(renderedItems[i])) renderedItems.RemoveAt(i);
+        }
+
+        for (int targetIndex = start; targetIndex < desired.Count; targetIndex++)
         {
             WidgetItem desiredItem = desired[targetIndex];
             if (targetIndex < renderedItems.Count &&

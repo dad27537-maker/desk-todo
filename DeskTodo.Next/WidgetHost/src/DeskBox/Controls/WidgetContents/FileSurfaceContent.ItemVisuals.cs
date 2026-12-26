@@ -3742,10 +3742,8 @@ public sealed partial class FileSurfaceContent
             state = FileItemSurfaceVisualState.DropTarget;
         }
 
-        WidgetItem? item =
-            FileItemSurface.FindOwner(border)?.DataContext as WidgetItem ??
-            border.DataContext as WidgetItem;
         FileItemSurface? surface = FileItemSurface.FindOwner(border);
+        WidgetItem? item = surface?.DataContext as WidgetItem ?? border.DataContext as WidgetItem;
         FileTransferPathState transferState = GetTransferState(item);
         surface?.SetTransferState(
             transferState,

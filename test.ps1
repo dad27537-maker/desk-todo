@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Release', 'Debug')][string]$Configuration = 'Release',
     [switch]$SkipBuild,
-    [string]$BuildDirectory = 'DeskTodo.Next\build'
+    [string]$BuildDirectory = 'D:\DeskTodo-Tests\build'
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,11 +14,15 @@ $targets = @('DeskTodoNativeSmoke', 'DeskTodoAsyncFileMoveSmoke', 'DeskTodoFence
     'DeskTodoOcrSmoke', 'DeskTodoOcrResultSmoke', 'DeskTodoTranslationSmoke',
     'DeskTodoTranslationWindowSmoke', 'DeskTodoOverlaySmoke', 'DeskTodoScreenshotOcrSmoke', 'DeskTodoLanTransferSmoke',
     'DeskTodoBlackHoleSmoke', 'DeskTodoWidgetSmoke', 'DeskTodoBlackHoleRenderSmoke')
-if (-not $SkipBuild) {
-    & (Join-Path $root 'build.ps1') -Configuration $Configuration -Targets $targets -BuildDirectory $BuildDirectory
+$original = Resolve-DeskBuildOutput $BuildDirectory
+Invoke-DeskBuild {
+    param($stage)
+    $buildPath = "$stage\native"
+    Invoke-DeskNativeBuild "$root\DeskTodo.Next" $buildPath $Configuration $targets -ConfigureOnly:$SkipBuild
+    if ($SkipBuild) {
+        Copy-DeskBuildTree "$original\$Configuration" "$buildPath\$Configuration" @('/XD','Widgets')
+    }
+    $ctest = Join-Path (Split-Path -Parent $cmake) 'ctest.exe'
+    & $ctest --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error
+    if ($LASTEXITCODE) {throw "Native tests failed ($LASTEXITCODE)"}
 }
-$buildPath = [System.IO.Path]::GetFullPath((Join-Path $root $BuildDirectory))
-$ctest = Join-Path (Split-Path -Parent $cmake) 'ctest.exe'
-& $ctest --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-

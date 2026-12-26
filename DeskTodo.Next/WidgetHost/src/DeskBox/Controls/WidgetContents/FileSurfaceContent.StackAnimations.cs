@@ -265,6 +265,9 @@ public sealed partial class FileSurfaceContent
         int delayMs)
     {
         Visual visual = ElementCompositionPreview.GetElementVisual(element);
+        // Register before the first mutation so failure during animation
+        // setup can still restore this tile when the transition is aborted.
+        _animatedStackElements.Add(element);
         Compositor compositor = visual.Compositor;
         visual.CenterPoint = new Vector3(
             (float)(element.ActualWidth / 2),
@@ -310,11 +313,11 @@ public sealed partial class FileSurfaceContent
         visual.StartAnimation(nameof(Visual.Opacity), opacity);
         visual.StartAnimation(nameof(Visual.Scale), scale);
         visual.Properties.StartAnimation("Translation", translation);
-        _animatedStackElements.Add(element);
     }
 
     private void StopAndRestoreStackAnimations()
     {
+        if (_animatedStackElements.Count == 0) return;
         foreach (FrameworkElement element in
                  _animatedStackElements.ToArray())
         {
@@ -333,9 +336,12 @@ public sealed partial class FileSurfaceContent
         _animatedStackElements.Clear();
     }
 
-    private static void RestoreStackAnimationElement(
+    private void RestoreStackAnimationElement(
         FrameworkElement element)
     {
+        // Loaded and Unloaded also run for ordinary file cells. Asking for
+        // their composition visual would create one just to reset it.
+        if (!_animatedStackElements.Contains(element)) return;
         Visual visual =
             ElementCompositionPreview.GetElementVisual(element);
         visual.StopAnimation(nameof(Visual.Opacity));
@@ -346,13 +352,13 @@ public sealed partial class FileSurfaceContent
         }
         catch (ArgumentException)
         {
-            // Freshly realized containers do not have the optional
-            // Translation property until their first stack animation.
+            // Setup may have been interrupted before Translation was set.
         }
         visual.Opacity = 1;
         visual.Scale = Vector3.One;
         visual.Properties.InsertVector3(
             "Translation",
             Vector3.Zero);
+        _animatedStackElements.Remove(element);
     }
 }

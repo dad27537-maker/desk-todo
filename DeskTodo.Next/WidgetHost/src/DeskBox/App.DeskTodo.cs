@@ -33,12 +33,48 @@ public partial class App
 
     internal static bool RequestDesktopRelaunch() => SendDesktop(0x8000 + 84, (uint)Environment.ProcessId);
 
-    private void ExitFromDesktopMenu()
+    internal void ExitFromDesktopMenu()
     {
         if (!HostedByDeskTodo || !SendDesktop(0x111, 3007)) ExitApplication();
     }
 
-    private static IReadOnlyList<NativeTrayMenuEntry> AddDesktopTools(IReadOnlyList<NativeTrayMenuEntry> entries)
+    internal BrowserDesktop FileDesktop { get; } = new();
+    internal Task SearchFromDock() => ToggleSearchPopupAsync();
+    private Views.FileBrowserWindow? _fileBrowser;
+
+    internal bool PickForDialog(DialogTarget? target)
+    {
+        if (target != null)
+        {
+            // Do not replace a pending file choice or steal focus during a transfer.
+            if (_fileBrowser is { Picking: true } or { Busy: true } ||
+                FileDesktop.IgnoredDialogApps.Contains(target.ApplicationName) || !target.IsLive) return false;
+            ShowFileBrowser();
+        }
+        _fileBrowser?.SetPicker(target);
+        return _fileBrowser != null;
+    }
+
+    internal void ShowFileBrowser(string? directory = null)
+    {
+        if (IsShuttingDown) return;
+        try
+        {
+            if (_fileBrowser == null)
+            {
+                _fileBrowser = new Views.FileBrowserWindow();
+                _fileBrowser.Closed += (_, _) => _fileBrowser = null;
+            }
+            _fileBrowser.ShowFolder(directory);
+        }
+        catch (Exception ex)
+        {
+            Log($"File browser: {ex}");
+            LayoutNotice(0, ex.Message, "文件管理", 0x10);
+        }
+    }
+
+    private IReadOnlyList<NativeTrayMenuEntry> AddDesktopTools(IReadOnlyList<NativeTrayMenuEntry> entries)
     {
         if (!HostedByDeskTodo) return entries;
         var menu = entries.ToList();
@@ -46,6 +82,8 @@ public partial class App
         if (index < 0) index = menu.Count;
         void Tool(int id, string title, string icon) => menu.Insert(index++, NativeTrayMenuEntry.Item(
             id, title, icon, true, () => RunTrayMenuActionAsync(() => DesktopTool((uint)id))));
+        menu.Insert(index++, NativeTrayMenuEntry.Item(3120, "文件管理", "\uE8B7", true,
+            () => RunTrayMenuActionAsync(() => ShowFileBrowser())));
         Tool(3003, "一键整理桌面", "\uE8A9");
         Tool(3115, "文件保存位置与迁移", "\uE8B7");
         Tool(3001, "刷新格子", "\uE72C");

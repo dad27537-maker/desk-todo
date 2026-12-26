@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using DeskBox.Services;
@@ -30,13 +32,60 @@ class Probe
         string root = Path.GetDirectoryName(data)!;
         string qa = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
         if (!root.StartsWith(qa + @"\", StringComparison.OrdinalIgnoreCase) || !root.EndsWith("unified-fixture")) return 44;
-        string profile = Path.Combine(root, "profile-" + Guid.NewGuid().ToString("N"));
+        string profile = Path.Combine(root, Environment.GetCommandLineArgs().Contains("--test-file-recovery")
+            ? "profile-startup" : "profile-" + Guid.NewGuid().ToString("N"));
         typeof(DeskBoxDataPathService).GetProperty("TestRootOverride", All)!.SetValue(null, profile);
         if (!DeskBoxDataPathService.Current.DataDirectory.StartsWith(profile, StringComparison.OrdinalIgnoreCase)) return 45;
         var asm = typeof(SettingsService).Assembly;
+        if (Environment.GetCommandLineArgs().Contains("--open-fixture")) return DialogProbe.Show(false, root);
+        if (Environment.GetCommandLineArgs().Contains("--save-fixture")) return DialogProbe.Show(true, root);
+        if (Environment.GetCommandLineArgs().Contains("--folder-fixture")) return DialogProbe.Show(false, root, true);
+        if (Environment.GetCommandLineArgs().Contains("--files") || Environment.GetCommandLineArgs().Contains("--browser-idle"))
+            return TransferStress.Run(root, files: true);
         if (Environment.GetCommandLineArgs().Contains("--stress")) return TransferStress.Run(root);
         if (Environment.GetCommandLineArgs().Contains("--grid-visuals")) return TransferStress.Run(root, true);
         if (Environment.GetCommandLineArgs().Contains("--layers")) { Run("layers", Layers.Test); return failed; }
+        Run("file list updates", () =>
+        {
+            var reconcile = asm.GetType("DeskBox.ViewModels.WidgetViewModel")!
+                .GetMethod("ReconcileRenderWindowPrefix", All)!
+                .CreateDelegate<Action<IEnumerable<WidgetItem>, ObservableCollection<WidgetItem>, int, int>>();
+            var items = Enumerable.Range(0, 1025).Select(_ => new WidgetItem()).ToArray();
+            var rows = new ObservableCollection<WidgetItem>(items.Take(1024));
+            int moves = 0, adds = 0, removes = 0;
+            rows.CollectionChanged += (_, e) =>
+            {
+                switch (e.Action)
+                {
+                    case NotifyCollectionChangedAction.Move: moves++; break;
+                    case NotifyCollectionChangedAction.Add: adds++; break;
+                    case NotifyCollectionChangedAction.Remove: removes++; break;
+                    default: throw new Exception("Unexpected reset or replacement");
+                }
+            };
+            var tail = items[1..1024];
+            reconcile(tail, rows, 1024, tail.Length);
+            Console.WriteLine($"first removal moves={moves} adds={adds} removes={removes}");
+            Check(rows.SequenceEqual(tail) && removes == 1 && moves == 0 && adds == 0,
+                "removing first of 1024 files does not move 1023 surviving cells");
+            reconcile(items, rows, 1024, items.Length);
+            moves = adds = removes = 0;
+            reconcile(items[1..], rows, 1024, 1024);
+            Check(rows.SequenceEqual(items.Skip(1)) && adds == 1 && removes == 1 && moves == 0,
+                "full grid removes one and reveals one without moving other rows");
+            moves = adds = removes = 0;
+            reconcile(items[1..], rows, 1024, 1024);
+            Check(moves + adds + removes == 0, "watcher replay causes no list updates");
+            var random = new Random(553);
+            for (int i = 0; i < 500; i++)
+            {
+                var order = items.Take(72).OrderBy(_ => random.Next()).Take(random.Next(73)).ToArray();
+                int budget = random.Next(80);
+                reconcile(order, rows, budget, order.Length);
+                if (!rows.SequenceEqual(order.Take(budget))) throw new Exception($"wrong order at iteration {i}");
+            }
+            Check(true, "500 mixed insert/remove/reorder and prefix budget changes");
+        });
         Run("grid widths", () =>
         {
             var fit = asm.GetType("DeskBox.Services.FileWidgetIconLayout")!.GetMethod("FitColumnWidth", All)!
@@ -55,6 +104,24 @@ class Probe
                 Check(true, $"whole columns preserved through resize scale={scale}");
             }
         });
+        Run("display notifications", () =>
+        {
+            var refresh = typeof(DisplayAreaWatcherService).GetMethod("ShouldRefreshWallpaper", All)!
+                .CreateDelegate<Func<uint, nuint, bool, bool>>();
+            var environment = typeof(DisplayAreaWatcherService).GetMethod("IsEnvironmentSettingChange", All)!
+                .CreateDelegate<Func<uint, nint, bool>>();
+            nint section = System.Runtime.InteropServices.Marshal.StringToHGlobalUni("Environment");
+            try
+            {
+                Check(environment(0x1A, section) && !refresh(0x1A, 0, environment(0x1A, section)),
+                    "environment sync avoids desktop material rebind");
+                Check(!environment(0x7E, section) && refresh(0x7E, 0, false) &&
+                    refresh(0x1A, 0x14, false) && refresh(0x1A, 0x43, false) &&
+                    refresh(0x1A, 0, environment(0x1A, 0)) && refresh(0x031A, 0, false),
+                    "display, wallpaper, high contrast and theme refresh preserved");
+            }
+            finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(section); }
+        });
         Run("transfer resources", () =>
         {
             var growth = asm.GetType("DeskBox.App")!.GetMethod("HasTransferMemoryGrowth", All)!
@@ -62,6 +129,14 @@ class Probe
             const long MiB = 1024 * 1024;
             Check(!growth(0, 150 * MiB) && !growth(120 * MiB, 127 * MiB) &&
                 growth(120 * MiB, 128 * MiB), "idle transfer cleanup requires settled baseline and significant growth");
+            var residual = asm.GetType("DeskBox.App")!.GetMethod("HasPostBurstGrowth", All)!
+                .CreateDelegate<Func<int, int, long, long, bool>>();
+            Check(!residual(0, 1600, 5 * MiB, 7 * MiB) &&
+                  !residual(1600, 1603, 5 * MiB, 7 * MiB) &&
+                  !residual(1600, 1621, 5 * MiB, 5 * MiB) &&
+                  !residual(1600, 1621, 0, 7 * MiB) &&
+                  residual(1600, 1608, 5 * MiB, 6 * MiB),
+                  "post-burst check requires valid baselines, handle and managed growth together");
             var nativePass = asm.GetType("DeskBox.App")!.GetMethod("CanOptimizeTransferHeaps", All)!
                 .CreateDelegate<Func<long, long, long, bool>>();
             Check(!nativePass(120 * MiB, 127 * MiB, 35000) &&
@@ -188,8 +263,9 @@ class Probe
                 int id = (int)entry.GetType().GetProperty("CommandId").GetValue(entry);
                 if (id != 0) { ids.Add(id); Console.WriteLine("menu " + id + " " + entry.GetType().GetProperty("Text").GetValue(entry)); }
             }
-            Check(ids.Distinct().Count() == ids.Count && new[] { 1, 2, 3, 4, 6, 7, 9, 3003, 3008, 3009, 3015, 3115, 3001, 3004, 3005, 3016, 3010, 3012, 3013, 3023, 3021, 3022, 3011, 3020 }.All(ids.Contains), "combined tray entries");
+            Check(ids.Distinct().Count() == ids.Count && new[] { 1, 2, 3, 4, 6, 7, 9, 3003, 3008, 3009, 3015, 3115, 3001, 3004, 3005, 3016, 3010, 3012, 3013, 3023, 3021, 3022, 3011, 3020, 3120 }.All(ids.Contains) && !ids.Contains(3121), "combined tray entries");
         });
+        Run("file browser", () => BrowserProbe.TestFiles(root, Check));
         Run("features", () =>
         {
             var factory = new WidgetContentFactory(new LocalizationService(new SettingsService()));

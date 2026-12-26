@@ -128,7 +128,11 @@ public sealed class DisplayAreaWatcherService : IDisposable
         UIntPtr subclassId,
         UIntPtr refData)
     {
-        if (WallpaperSample.IsWallpaperChange(message, wParam))
+        // Environment broadcasts also use wParam=0. Do not recreate every
+        // desktop backdrop when a process merely updates PATH.
+        bool environment = message == WmSettingChange && wParam.ToUInt64() != SpiSetWorkArea &&
+            IsEnvironmentSettingChange(message, lParam);
+        if (ShouldRefreshWallpaper(message, wParam, environment))
             WallpaperChanged?.Invoke();
 
         if (message is WmDisplayChange or WmDpiChanged ||
@@ -136,7 +140,7 @@ public sealed class DisplayAreaWatcherService : IDisposable
         {
             PollForChanges();
         }
-        else if (IsEnvironmentSettingChange(message, lParam))
+        else if (environment)
         {
             ProcessEnvironmentSyncService.ScheduleRefreshFromSettingChange();
         }
@@ -147,6 +151,9 @@ public sealed class DisplayAreaWatcherService : IDisposable
 
         return Win32Helper.DefSubclassProc(hWnd, message, wParam, lParam);
     }
+
+    internal static bool ShouldRefreshWallpaper(uint message, nuint wParam, bool environment) =>
+        !environment && WallpaperSample.IsWallpaperChange(message, wParam);
 
     internal static bool IsEnvironmentSettingChange(uint message, IntPtr lParam)
     {

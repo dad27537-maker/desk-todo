@@ -993,6 +993,7 @@ public sealed partial class WidgetManager
         // re-show pass (deferred bounds reconciliation, group restore) already
         // respects the hidden session while the windows are being created.
         _startupHiddenSessionActive = hideWidgetsAtStartup;
+        BeginStartupFileWindows(configs, hideWidgetsAtStartup);
 
         await StartupWidgetRestoreRunner.RestoreAsync(
             StartupWidgetRestoreRunner.Prioritize(configs, hideWidgetsAtStartup),
@@ -1021,25 +1022,7 @@ public sealed partial class WidgetManager
         if (!hideWidgetsAtStartup)
         {
             await RestoreVisibleWidgetGroupsAsync();
-            // An early shell can close while a sibling is being hydrated.
-            // Retry only missing ungrouped hosts during visible startup.
-            if (App.HostedByDeskTodo)
-            {
-                foreach (var config in configs)
-                {
-                    if (App.IsShuttingDown) break;
-                    if (config.WidgetKind != WidgetKind.File || config.IsDisabled ||
-                        IsDeleted(config.Id) || FindConfig(config.Id) == null ||
-                        WidgetGroupSettings.FindByMember(_settingsService.Settings, config.Id) != null ||
-                        GetLoadedWindow(config.Id) is { Visible: true }) continue;
-                    try
-                    {
-                        App.Log($"[Startup] Recovering missing file window {config.Id}");
-                        await ShowWidgetAsync(config.Id, reveal: false);
-                    }
-                    catch (Exception ex) { App.Log($"[Startup] File window recovery failed: {ex}"); }
-                }
-            }
+            FinishStartupFileWindows();
         }
 
         // Window creation can temporarily apply compact/capsule geometry
@@ -1238,6 +1221,7 @@ public sealed partial class WidgetManager
         _ = DeskBox.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(config);
 
         ApplyNewWidgetPlacement(config);
+        if (App.HostedByDeskTodo) RemovedFolderLayouts.Apply(config);
         _settingsService.Settings.Widgets.Add(config);
         await SyncMappedWidgetShortcutAsync(config);
         await _settingsService.SaveAsync();
@@ -1750,6 +1734,7 @@ public sealed partial class WidgetManager
             return;
         }
 
+        _startupFileWindows = null;
         InteractionBreadcrumbRecorder.Record("tray-hide-start");
         CancelAllWidgetSurfaceSwitches();
         var hideCandidates = GetLoadedDesktopWindows()
@@ -2364,6 +2349,8 @@ public sealed partial class WidgetManager
             await RemoveWidgetArtifactsAsync(widgetId);
         }
 
+        if (App.HostedByDeskTodo && config != null && removalAction == WidgetRemovalAction.RemoveWidgetOnly)
+            RemovedFolderLayouts.Remember(config);
         InteractionBreadcrumbRecorder.Record("widget-remove", "commit");
         _settingsService.RemoveWidgetImmediate(widgetId);
         _topologyLayoutService.RemoveSurface(_settingsService.Settings, widgetId);
@@ -2881,6 +2868,7 @@ public sealed partial class WidgetManager
     /// </summary>
     public void CloseAll()
     {
+        _startupFileWindows = null;
         CancelAllWidgetSurfaceSwitches();
         StopTrayLayerRestoreMonitor();
         StopDesktopPinnedBeddingWatchdog();
@@ -3242,6 +3230,12 @@ public sealed partial class WidgetManager
                     return;
                 }
 
+                if (App.IsShuttingDown || GetLoadedWindow(closedConfig.Id) is not null) return;
+                if (!window.CloseRequestedByManager && ProtectStartupFileWindow(closedConfig.Id))
+                {
+                    App.Log($"[Startup] Unexpected file window close id={closedConfig.Id} hwnd=0x{window.WindowHandle:X}");
+                    return;
+                }
                 closedConfig.IsVisible = false;
                 SetWidgetGroupVisibility(closedConfig, isVisible: false);
                 _settingsService.SaveDebounced();

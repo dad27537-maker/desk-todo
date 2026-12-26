@@ -130,14 +130,23 @@ public static partial class WidgetLayerService
             flags |= Win32Helper.SWP_SHOWWINDOW;
         }
 
-        if (!Win32Helper.SetWindowPos(window, anchor, 0, 0, 0, 0, flags))
-        {
-            return false;
-        }
-
+        bool positioned = Win32Helper.SetWindowPos(window, anchor, 0, 0, 0, 0, flags);
         bool topMost = Win32Helper.IsWindowTopMost(window);
+        // An insertion behind a topmost sibling can succeed without changing
+        // the band of an owned window. Promote only our own visible peer,
+        // then restore its requested position under any unrelated overlays.
+        if (!topMost && !wasTopMost && anchor != Win32Helper.HWND_TOPMOST &&
+            Win32Helper.IsWindowTopMost(host) && Win32Helper.IsWindowVisible(window) &&
+            Win32Helper.IsWindowInCurrentProcess(window))
+        {
+            if (!Win32Helper.SetWindowPos(window, Win32Helper.HWND_TOPMOST, 0, 0, 0, 0, flags))
+                return false;
+            positioned = Win32Helper.IsWindowTopMost(anchor) &&
+                Win32Helper.SetWindowPos(window, anchor, 0, 0, 0, 0, flags);
+            topMost = Win32Helper.IsWindowTopMost(window);
+        }
         // Explorer's owner rules may adjust the requested insertion point.
-        bool aboveHost = topMost && Win32Helper.IsWindowTopMost(host) &&
+        bool aboveHost = positioned && topMost && Win32Helper.IsWindowTopMost(host) &&
             IsHighestPeer(window, [window, host]);
         if (topMost && !wasTopMost)
         {

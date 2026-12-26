@@ -1061,7 +1061,7 @@ public partial class WidgetViewModel
         CancellationToken cancellationToken)
     {
         await HydrateShortcutTargetsAsync(generation, cancellationToken);
-        await HydrateShellKindsAsync(generation, cancellationToken);
+        if (NeedsShellKinds) await HydrateShellKindsAsync(generation, cancellationToken);
     }
 
     private async Task HydrateShortcutTargetsAsync(
@@ -1118,6 +1118,7 @@ public partial class WidgetViewModel
         for (int start = 0; start < items.Count; start += ShellKindHydrationBatchSize)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (!NeedsShellKinds) return;
             if (generation != Volatile.Read(ref _itemHydrationGeneration))
             {
                 return;

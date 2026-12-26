@@ -143,6 +143,11 @@ public sealed partial class FileSurfaceContent
 
         if (hasPath)
         {
+            if (App.HostedByDeskTodo)
+            {
+                menu.Items.Add(WidgetMenuPanels.Link("在文件管理中打开", "\uE8B7",
+                    () => { if (Current()) App.Current.ShowFileBrowser(directory); }));
+            }
             menu.Items.Add(Command("Settings.ManagedStorage.OpenTooltip", "\uE838", () =>
             {
                 string resolved = FileService.TryResolveExistingPathForTraversal(directory, out var physical)
@@ -223,6 +228,12 @@ public sealed partial class FileSurfaceContent
                     prepare => ViewModel.BrowseFolderOnceAsync(folder, prepare), navigatingUp: false));
         };
         items.Add(other);
+        if (App.HostedByDeskTodo)
+            items.Add(WidgetMenuPanels.Link("在文件管理中打开", "\uE8B7",
+                () => { if (Current()) App.Current.ShowFileBrowser(path); }));
+        if (App.HostedByDeskTodo && App.Current.WidgetManager is { } manager)
+            items.Add(WidgetMenuPanels.Link("从文件夹重建格子", "\uE80A",
+                () => { if (Current()) _ = RunAsync(() => manager.RebuildFolderAsync(path)); }));
         if (ShellLaunchService.CanOpenTerminal(path))
         {
             var terminal = CreateMenuItem("ExplorerMenu.Terminal", "\uE756");

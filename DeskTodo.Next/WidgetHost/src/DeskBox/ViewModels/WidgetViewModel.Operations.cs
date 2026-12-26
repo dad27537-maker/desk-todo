@@ -382,7 +382,8 @@ public partial class WidgetViewModel
             var finalizeStopwatch = Stopwatch.StartNew();
             batchScope.Dispose();
             finalizeStopwatch.Stop();
-            if (materialized.Length > 0)
+            if (materialized.Length > 0 && (App.IsVerboseLoggingEnabled ||
+                upsertStopwatch.ElapsedMilliseconds + finalizeStopwatch.ElapsedMilliseconds >= 100))
             {
                 // upsertLoopMs and finalizeSyncMs together bound the
                 // post-processing this widget runs on the UI thread; neither

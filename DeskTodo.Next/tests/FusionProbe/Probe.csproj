@@ -11,6 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="../ProbeFusion/DeskBox.dll" />
+    <Reference Include="../ProbeFusion/CommunityToolkit.Mvvm.dll" />
     <Reference Include="../ProbeFusion/Microsoft.Windows.SDK.NET.dll" />
     <Reference Include="../ProbeFusion/WinRT.Runtime.dll" />
     <Reference Include="../ProbeFusion/Microsoft.WinUI.dll" />

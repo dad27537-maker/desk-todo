@@ -88,25 +88,25 @@ public sealed partial class FileService
         try
         {
             reporter.Report(FileTransferPhase.Preparing, force: true);
+            // Both callers run the complete plan on a worker. Avoid
+            // queueing another worker just to do this synchronous scan.
+            cancellationToken.ThrowIfCancellationRequested();
             Dictionary<string, TransferWorkEstimate> estimates =
-                await Task.Run(
-                    () => EstimateTransferWork(operations, cancellationToken),
-                    cancellationToken);
+                EstimateTransferWork(operations, cancellationToken);
             reporter.SetTotalBytes(
                 estimates.Values.All(estimate => estimate.IsExact)
                     ? estimates.Values.Sum(estimate => estimate.Bytes)
                     : null);
-            App.Log(
-                $"[FileTransfer] Managed start count={operations.Count} " +
-                $"move={move} totalBytes={reporter.TotalBytes?.ToString() ?? "unknown"}");
+            if (App.IsVerboseLoggingEnabled)
+                App.Log(
+                    $"[FileTransfer] Managed start count={operations.Count} " +
+                    $"move={move} totalBytes={reporter.TotalBytes?.ToString() ?? "unknown"}");
             reporter.Report(FileTransferPhase.Transferring, force: true);
 
             foreach (TransferOperation operation in operations)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await Task.Run(
-                    () => EnsureSafeDirectoryTransfers([operation]),
-                    cancellationToken);
+                EnsureSafeDirectoryTransfers([operation]);
 
                 estimates.TryGetValue(operation.SourcePath, out TransferWorkEstimate? estimate);
                 while (true)
@@ -665,20 +665,30 @@ public sealed partial class FileService
         bool canUseAtomicMove = !forceChunkedForTesting && CanUseAtomicMove(
             sourceFilePath,
             destinationFilePath);
-        App.Log(
-            $"[FileTransfer] File move mode=" +
-            $"{(canUseAtomicMove ? "atomic" : "chunked-cross-volume")} " +
-            $"name='{sourceInfo.Name}' bytes={sourceLength} " +
-            $"sourceRoot='{Path.GetPathRoot(sourceFilePath)}' " +
-            $"destinationRoot='{Path.GetPathRoot(destinationFilePath)}'");
+        if (App.IsVerboseLoggingEnabled)
+            App.Log(
+                $"[FileTransfer] File move mode=" +
+                $"{(canUseAtomicMove ? "atomic" : "chunked-cross-volume")} " +
+                $"name='{sourceInfo.Name}' bytes={sourceLength} " +
+                $"sourceRoot='{Path.GetPathRoot(sourceFilePath)}' " +
+                $"destinationRoot='{Path.GetPathRoot(destinationFilePath)}'");
 
         try
         {
             if (canUseAtomicMove)
             {
-                await Task.Run(
-                    () => File.Move(sourceFilePath, destinationFilePath),
-                    cancellationToken);
+                // Other callers may enter directly from a UI thread.
+                if (Thread.CurrentThread.IsThreadPoolThread && SynchronizationContext.Current is null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    File.Move(sourceFilePath, destinationFilePath);
+                }
+                else
+                {
+                    await Task.Run(
+                        () => File.Move(sourceFilePath, destinationFilePath),
+                        cancellationToken);
+                }
                 reporter.AddBytes(sourceLength, sourceInfo.Name, force: true);
                 Win32Helper.NotifyShellItemMoved(sourceFilePath, destinationFilePath);
                 return;

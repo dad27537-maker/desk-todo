@@ -13,6 +13,7 @@ internal sealed class ShowDesktopLayerSession
     private Phase _phase;
     private IntPtr _host;
     private int _round;
+    private Dictionary<IntPtr, int>? _rankBuffer;
 
     internal void Reset()
     {
@@ -47,7 +48,11 @@ internal sealed class ShowDesktopLayerSession
 
         // A desktop reorder can arrive after focus has already moved on.
         // Rank, not the TOPMOST bit or owner, tells us who is obscured.
-        var ranks = ReadRanks();
+        // A shell reorder ranks hundreds of HWNDs. Lease the buffer for this
+        // observation only: SetWindowPos can synchronously re-enter Observe.
+        var ranks = _rankBuffer ?? [];
+        _rankBuffer = null;
+        ReadRanks(ranks);
         if (!ranks.TryGetValue(host, out int hostRank)) return;
         var samples = new List<(ShowDesktopWidget Widget, WindowFacts Before, string Action)>();
         var displaced = new List<ShowDesktopWidget>();
@@ -81,7 +86,7 @@ internal sealed class ShowDesktopLayerSession
         if (displaced.Count > 0)
         {
             WidgetLayerService.RepairShowDesktopOrder(desktopView, host, promoted, displaced);
-            ranks = ReadRanks();
+            ReadRanks(ranks);
         }
         string phaseName = promoted ? "show" : desktopForeground ? "desktop-foreground" : "restore";
         foreach ((ShowDesktopWidget widget, WindowFacts before, string action) in samples)
@@ -100,6 +105,11 @@ internal sealed class ShowDesktopLayerSession
             }
             _last[hwnd] = after;
         }
+        if (ranks.EnsureCapacity(0) <= 4096)
+        {
+            ranks.Clear();
+            _rankBuffer = ranks;
+        }
         if (phase == Phase.Resting && source == "shell-settled")
         {
             _placed.Clear();
@@ -107,15 +117,14 @@ internal sealed class ShowDesktopLayerSession
         }
     }
 
-    private static Dictionary<IntPtr, int> ReadRanks()
+    private static void ReadRanks(Dictionary<IntPtr, int> ranks)
     {
-        Dictionary<IntPtr, int> ranks = [];
+        ranks.Clear();
         Win32Helper.EnumWindows((hwnd, _) =>
         {
             ranks[hwnd] = ranks.Count;
             return true;
         }, IntPtr.Zero);
-        return ranks;
     }
 
     private static WindowFacts ReadWindow(IntPtr hwnd, IntPtr host, IntPtr view, Dictionary<IntPtr, int> ranks) =>

@@ -2709,8 +2709,23 @@ public partial class WidgetViewModel
         PersistManualOrderSnapshotIfChanged();
     }
 
+    private bool _wasGroupingByKind;
+    private bool NeedsShellKinds => UsesStackProjection && AutoStacking &&
+        FileStackGroupBy == SettingsService.FileStackGroupByKind;
+
     private void RebuildStackDisplayItems()
     {
+        // A change of grouping can require metadata without any folder changes.
+        // Let this projection finish before starting the additional hydration.
+        bool byKind = NeedsShellKinds;
+        if (byKind && !_wasGroupingByKind && Items.Count > 0)
+            _dispatcherQueue?.TryEnqueue(() =>
+            {
+                if (!_isDisposed && NeedsShellKinds &&
+                    Items.Any(item => !item.IsFolder && !item.IsShellKindLoaded))
+                    StartItemHydration();
+            });
+        _wasGroupingByKind = byKind;
         // A synchronous rebuild also consumes any queued source changes, so the
         // dispatcher callback does not repeat the same work after a group switch.
         _stackRebuildQueued = false;
@@ -3801,33 +3816,8 @@ public partial class WidgetViewModel
         }
     }
 
-    private void ReconcileStackDisplayItems(IReadOnlyList<WidgetItem> desired)
-    {
-        for (int targetIndex = 0; targetIndex < desired.Count; targetIndex++)
-        {
-            WidgetItem desiredItem = desired[targetIndex];
-            if (targetIndex < _stackDisplayItems.Count &&
-                ReferenceEquals(_stackDisplayItems[targetIndex], desiredItem))
-            {
-                continue;
-            }
-
-            int existingIndex = IndexOfReference(_stackDisplayItems, desiredItem, targetIndex + 1);
-            if (existingIndex >= 0)
-            {
-                _stackDisplayItems.Move(existingIndex, targetIndex);
-            }
-            else
-            {
-                _stackDisplayItems.Insert(targetIndex, desiredItem);
-            }
-        }
-
-        while (_stackDisplayItems.Count > desired.Count)
-        {
-            _stackDisplayItems.RemoveAt(_stackDisplayItems.Count - 1);
-        }
-    }
+    private void ReconcileStackDisplayItems(IReadOnlyList<WidgetItem> desired) =>
+        ReconcileProjectedItems(_stackDisplayItems, desired);
 
     private static int IndexOfReference(
         IReadOnlyList<WidgetItem> items,

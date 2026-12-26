@@ -1016,10 +1016,12 @@ public sealed partial class NativeDropTarget : IDisposable
             targetKind: targetKind,
             domain: dropDomain,
             sourceOrigin: dropOrigin);
-        App.Log($"[DropTarget] SourceDecision gesture={gestureId} hintCount={_dragPathHints.Count} " +
-            $"pathCount={effectivePaths.Count} hintProtection={hintOrigin.InboundProtection} " +
-            $"dropProtection={dropOrigin.InboundProtection} moveProtected={dropOrigin.IsMoveProtectedSystemOrSharedSource} " +
-            $"hoverEffect={hoverFeedbackEffect} dropEffect={feedbackEffect} copyRequested={copyRequested}");
+        if (App.IsVerboseLoggingEnabled || hoverFeedbackEffect != feedbackEffect ||
+            hintOrigin.InboundProtection != dropOrigin.InboundProtection || dropOrigin.IsMoveProtectedSystemOrSharedSource)
+            App.Log($"[DropTarget] SourceDecision gesture={gestureId} hintCount={_dragPathHints.Count} " +
+                $"pathCount={effectivePaths.Count} hintProtection={hintOrigin.InboundProtection} " +
+                $"dropProtection={dropOrigin.InboundProtection} moveProtected={dropOrigin.IsMoveProtectedSystemOrSharedSource} " +
+                $"hoverEffect={hoverFeedbackEffect} dropEffect={feedbackEffect} copyRequested={copyRequested}");
         if (_shellVisualActive)
         {
             NativeDropImageManager.Drop(
@@ -1036,7 +1038,7 @@ public sealed partial class NativeDropTarget : IDisposable
 
         // Always log so we can tell whether the native OLE drop target receives
         // CF_HDROP drops (WeChat / Explorer) at all, and what it extracted.
-        App.Log(
+        App.LogNativeDrop(
             $"[DropTarget] NativeDrop received count={paths.Count} " +
             $"temp={containsTemporaryFiles} shellApps={createdShellApplicationLinks} " +
             $"allowed={allowedEffects} feedback={feedbackEffect} " +

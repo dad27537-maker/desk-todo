@@ -1,4 +1,4 @@
-﻿using Microsoft.Windows.AppLifecycle;
+using Microsoft.Windows.AppLifecycle;
 using Microsoft.Windows.AppNotifications;
 using Microsoft.Windows.AppNotifications.Builder;
 
@@ -302,6 +302,7 @@ public sealed class NativeAppNotificationService : IDisposable
             }
 
             AppNotificationManager.Default.Show(builder.BuildNotification());
+            DesktopCenter.Add(title, message);
             return true;
         }
         catch (Exception ex)

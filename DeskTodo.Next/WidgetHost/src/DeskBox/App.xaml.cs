@@ -115,6 +115,7 @@ public partial class App : Application
     private static readonly System.Collections.Concurrent.ConcurrentQueue<string> s_logQueue = new();
     private static readonly SemaphoreSlim s_logSignal = new(0, 1);
     private static int s_logWakePending;
+    private static int s_batchDropLogs;
     private static readonly object s_logFileWriteGate = new();
     private static int s_logWorkerStarted;
     private static int s_pendingLogLineCount;
@@ -871,6 +872,12 @@ public partial class App : Application
         IsDeskBoxWindow(hwnd) ||
         DeskBox.Helpers.TransientInputFocusGuard.IsWindowsTextInputExperienceWindow(hwnd);
 
+    internal static void LogNativeDrop(string msg)
+    {
+        Interlocked.Exchange(ref s_batchDropLogs, 1);
+        Log(msg);
+    }
+
     public static void Log(string msg)
     {
         try
@@ -931,6 +938,11 @@ public partial class App : Application
         while (true)
         {
             await s_logSignal.WaitAsync().ConfigureAwait(false);
+            // Let a short native drop and its completion records share a
+            // single append. Hold the wake flag until the fixed window ends,
+            // never extending it. Explicit shutdown/crash drains bypass this.
+            if (Interlocked.Exchange(ref s_batchDropLogs, 0) != 0)
+                await Task.Delay(60).ConfigureAwait(false);
             Interlocked.Exchange(ref s_logWakePending, 0);
             DrainLogQueue();
         }
@@ -941,6 +953,7 @@ public partial class App : Application
         lock (s_logFileWriteGate)
         {
             int remaining = Volatile.Read(ref s_pendingLogLineCount);
+            if (remaining == 0) return;
             var builder = new System.Text.StringBuilder();
             while (remaining > 0)
             {
@@ -1999,6 +2012,7 @@ public partial class App : Application
 
             if (!HostedByDeskTodo) RunOptionalStartupStep("background-update-check", ScheduleBackgroundUpdateCheck);
             RunOptionalStartupStep("desktodo-commands", RegisterDeskTodoCommands);
+            if (HostedByDeskTodo) RunOptionalStartupStep("file-desktop", FileDesktop.Start);
             RunOptionalStartupStep("background-widget-catalog-sync", ScheduleBackgroundWidgetCatalogSync);
             RunOptionalStartupStep(
                 "update-installer-prune",
@@ -5569,6 +5583,7 @@ public partial class App : Application
 
         EffectivePerformanceSettings performance =
             PerformanceSettingsPolicy.Resolve(SettingsService.Settings);
+        ConfigureGrowthObservation(performance.VisibleIdleCacheCleanupDelaySeconds);
         bool visibleIdleCleanupEnabled =
             ConfigureVisibleIdleMemoryTracker(performance);
         if (!visibleIdleCleanupEnabled)
@@ -5688,6 +5703,12 @@ public partial class App : Application
             _ = Win32Helper.TryGetCurrentProcessMemoryBytes(
                 out long workingSetAfter,
                 out long privateBytesAfter);
+            // Reuse the existing idle pass. Only schedule a follow-up when
+            // private commit has actually grown beyond the settled baseline.
+            if (HostedByDeskTodo &&
+                HasTransferMemoryGrowth(Interlocked.Read(ref _settledPrivateBytes), privateBytesAfter) &&
+                _transferIdleTimer is not { IsRunning: true })
+                BrowserResourcesReleased();
             _visibleIdleMemoryTracker.CommitMaintenance(
                 DateTimeOffset.UtcNow);
             nextScheduleDelay = ResolveNextVisibleIdleMaintenanceDelay(
@@ -5824,6 +5845,7 @@ public partial class App : Application
             PerformanceSettingsPolicy.Resolve(app.SettingsService.Settings);
         IconHelper.ConfigurePerformanceCacheBudget(performance.CacheBudget);
         app._visibleIdleMemoryTracker.Reset();
+        app.ConfigureGrowthObservation(performance.VisibleIdleCacheCleanupDelaySeconds);
         if (app.ConfigureVisibleIdleMemoryTracker(performance) &&
             app.WidgetManager?.HasVisibleWidgets == true)
         {
@@ -7345,6 +7367,8 @@ public partial class App : Application
             ShutdownStep.Sync("global-hotkey", () => { GlobalHotkeyService?.Dispose(); GlobalHotkeyService = null; }),
             ShutdownStep.Sync("widgets", () => WidgetManager?.CloseAll()),
             ShutdownStep.Sync("drag-toast-hud", () => DesktopToastHudService.Shared.Shutdown()),
+            ShutdownStep.Sync("file-desktop", FileDesktop.Dispose),
+            ShutdownStep.Sync("file-browser", () => { _fileBrowser?.Close(); _fileBrowser = null; }),
             ShutdownStep.Sync("desktop-organization-window", () => { _desktopOrganizationWindow?.CloseForShutdown(); _desktopOrganizationWindow = null; }),
             ShutdownStep.Sync("custom-widget-studio-window", () => { ShutdownStudioHost(); ShutdownStudioIpcServer(); }),
             ShutdownStep.Sync("settings-window", () =>

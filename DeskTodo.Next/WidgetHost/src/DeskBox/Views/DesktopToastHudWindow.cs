@@ -1259,13 +1259,35 @@ internal sealed partial class DesktopToastHudWindow : Window
             if (!_closed && !_isShown)
             {
                 _idleReclaimTimer.Stop();
-                // Keep undo available for its entire visible lifetime.
-                // Retire the hidden transfer XAML tree before idle cleanup.
-                _idleReclaimTimer.Interval = TimeSpan.FromSeconds(
-                    IsTransferReceipt(_currentSpec.HintId)
-                        ? 6 : IdleWindowReclaimDelaySeconds);
-                _idleReclaimTimer.Start();
+                // Repeated creation of the transfer HUD leaves four native
+                // dispatcher timers per burst. Reuse the service's one window
+                // while it stays on this desktop, with all its timers stopped.
+                if (IsTransferReceipt(_currentSpec.HintId))
+                {
+                    SuspendTransferHud();
+                }
+                else
+                {
+                    _idleReclaimTimer.Start();
+                }
             }
+        }
+    }
+
+    private void SuspendTransferHud()
+    {
+        _shownReceipt = null;
+        _currentSpec = default;
+        ResetHostVisualMotion();
+        try
+        {
+            _messageText.Text = string.Empty;
+            _actionButton.Content = null;
+            _backdropBridge?.Suspend();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[DragHud] Suspend failed: {ex.Message}");
         }
     }
 

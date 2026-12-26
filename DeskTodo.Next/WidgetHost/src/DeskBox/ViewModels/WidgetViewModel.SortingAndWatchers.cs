@@ -1270,6 +1270,7 @@ public partial class WidgetViewModel
 
     private void RemoveItemByPath(string path, bool persistManualOrder = true)
     {
+        FileService.InvalidateShellKind(path);
         int index = FindItemIndexForManagedMutation(path);
         if (index < 0)
         {

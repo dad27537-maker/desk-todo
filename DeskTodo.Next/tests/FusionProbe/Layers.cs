@@ -58,7 +58,8 @@ class Layers
             }
             void Sample(string phase)
             {
-                var ranks = (Dictionary<nint, int>)sessionType.GetMethod("ReadRanks", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
+                var ranks = new Dictionary<nint, int>();
+                sessionType.GetMethod("ReadRanks", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { ranks });
                 foreach (var h in handles.Append(host)) Console.WriteLine($"Window {h:X} root={GetAncestor(h, 2):X} visible={IsWindowVisible(h)} cloak={DwmGetWindowAttribute(h, 14, out uint cloaked, 4)}/{cloaked} prev={GetWindow(h, 3):X} rank={ranks.GetValueOrDefault(h, -1)} of {ranks.Count}");
                 Console.WriteLine(phase + " visible-above=" + string.Join(",", handles.Select(h => Above(h, host))) + " originalMinimized=" + IsIconic(fg) + " foreground=" + GetForegroundWindow().ToString("X"));
             }
